@@ -1,0 +1,6 @@
+{
+  "name": "HYPERBOOST Finance",
+  "description": "Sistem Keuangan Modern Terenkripsi HYPERBOOST dengan Dasbor Interaktif, Mode Gelap, dan Notifikasi Real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2023 @@
+tolong perbarui pada bagian “Buku Mutasi Kas”, Jika ada update mutasi agar notifikasi whatsapp bisa otomatis terkirim ke nomor atau grup whatsapp sebagai bukti mutasi realtime. Setiap akun mempunyai settingan nomor untuk notifikasi mutasi . 
+
+API Whatsapp yang saya akan gunakan dari “KIRIMI”, tolong sesuaikan konfigurasinya dari LLM yang saya lampirkan di bawah.
+
+LLM Kirimi : # Kirimi WhatsApp API — Referensi Lengkap
+
+Dokumen ini berisi seluruh endpoint API Kirimi beserta aturan pemakaiannya.
+Gunakan sebagai satu-satunya sumber saat menulis kode integrasi.
+
+## Dasar
+
+- Base URL: `https://api.kirimi.id`
+- Semua endpoint memakai method POST dengan body JSON.
+- Header wajib: `Content-Type: application/json`.
+- Autentikasi ikut di dalam body, bukan header: setiap request wajib memuat
+  `user_code` dan `secret` milik akun. Keduanya diambil dari menu Kredensial
+  di dashboard Kirimi.
+
+## Bentuk respons
+
+Semua endpoint mengembalikan amplop yang sama:
+
+```json
+{ "success": true, "data": {}, "message": "OK" }
+```
+
+Periksa `success`, jangan hanya status HTTP. Saat gagal, `success` bernilai
+false dan `message` berisi alasannya. Kode HTTP yang umum: 400 parameter tidak
+lengkap atau tidak valid, 401 secret salah, 403 akses ditolak, 404 data tidak
+ditemukan, 429 terlalu banyak permintaan, 500 kesalahan server.
+
+## Dua jalur pengiriman, jangan tertukar
+
+Kirimi punya dua jalur yang perilakunya berbeda:
+
+1. Perangkat QR Scan. Nomor disambungkan dengan memindai QR. Bisa mengirim teks
+   bebas kapan saja dan bisa mengirim ke grup. Sambungannya tidak resmi, jadi
+   bisa terputus sewaktu-waktu dan rawan dibatasi WhatsApp bila dipakai
+   mengirim massal ke nomor asing.
+2. WhatsApp Business API resmi (WABA). Sambungan resmi lewat Meta, jauh lebih
+   stabil, tapi tunduk pada aturan Meta di bawah ini.
+
+## Aturan WABA yang wajib dipatuhi
+
+- Pesan yang dimulai oleh bisnis wajib memakai template yang sudah disetujui
+  Meta. Kirim lewat `/v1/waba/send-message` dengan `template_name`. Tidak bisa
+  diganti teks bebas.
+- Balasan bebas teks hanya boleh dalam window 24 jam sejak pesan masuk terakhir
+  dari nomor tersebut. Pakai `/v1/waba/messages/reply`. Di luar window,
+  endpoint ini menolak dan meminta template.
+- WhatsApp Flow (form interaktif): `POST /v1/waba/send-flow` dengan user_code,
+  secret, waba_id, to, flow_id, flow_cta, body_text (wajib), opsional header_text,
+  footer_text, flow_action, starting_screen, prefill_data, flow_token,
+  phone_number_id. Response: { success: true, message: "Flow terkirim", data: { message_id,
+  flow_token, sent_at, to, waba_id } }.
+  Hanya dalam window 24 jam; Flow harus PUBLISHED dan milik waba_id; paket harus
+  menyertakan fitur Flow. Di luar window: buat template dengan tombol Flow di
+  dashboard, lalu kirim lewat `/v1/waba/send-message` (template_name), opsional
+  buttons: [{ index, sub_type: "flow", flow_token, flow_action_data }]. Flow
+  yang dikirim lewat `/v1/waba/messages/reply` juga dilacak dan response-nya
+  memuat flow_token. Jawaban customer ada di rekap Flow di dashboard.
+- Endpoint WABA memakai `waba_id`, bukan `device_id`.
+- Cloud API tidak bisa mengirim ke grup WhatsApp. Pengiriman ke grup hanya bisa
+  lewat perangkat QR Scan.
+- Sejak 1 Oktober 2026 Meta menagih template utility yang dikirim dalam window
+  24 jam, dan pesan layanan (service) setelah jatah gratis 1.000 pesan per nomor
+  per bulan habis. Sebelum itu keduanya gratis.
+
+## Sukses bukan berarti sampai
+
+Untuk endpoint WABA, jawaban sukses berarti Meta menerima permintaan Kakak dan
+memberi message_id, bukan berarti pesannya sudah sampai ke penerima. Meta bisa
+melaporkan kegagalan beberapa detik kemudian, misalnya karena pengaturan
+pembayaran di akun Meta belum lengkap atau nomor tujuan tidak bisa menerima.
+Respons kami menyertakan delivery_status: "accepted" untuk menegaskan hal ini.
+
+Status akhirnya dikirim ke webhook Kakak sebagai message.sent, message.ack, dan
+message.failed. Jangan menyimpulkan pengiriman berhasil hanya dari jawaban
+endpoint, apalagi sebelum mengirim ke seluruh daftar. Kirim satu pesan uji,
+tunggu status akhirnya, baru lanjutkan.
+
+## Catatan praktis saat menulis kode
+
+- Format nomor tujuan: kode negara tanpa tanda plus, contoh 6281234567890.
+- Untuk broadcast, beri jeda antar pesan. Jeda terlalu pendek dari nomor baru
+  adalah pemicu pembatasan paling sering.
+- Nomor perangkat yang baru tersambung sebaiknya dinaikkan volumenya bertahap,
+  bukan langsung dipakai mengirim ratusan pesan.
+- Periksa status perangkat sebelum mengirim massal, dan hentikan proses bila
+  sebuah pengiriman gagal karena perangkat terputus, supaya sisa daftar tidak
+  ikut tercatat gagal.
+
+## Daftar endpoint (51)
+
+## Auth & Device
+
+Mengelola kredensial, koneksi perangkat, dan informasi akun.
+
+### User Info
+
+`POST https://api.kirimi.id/v1/user-info`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+### Create Device
+
+`POST https://api.kirimi.id/v1/create-device`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `package_id` | number | ya | ID paket untuk perangkat |
+| `voucher_code` | string | tidak | Kode voucher opsional untuk diskon |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "package_id": "PACKAGE-ID",
+  "voucher_code": "VOUCHER-CODE (optional)"
+}
+```
+
+### Connect Device
+
+`POST https://api.kirimi.id/v1/connect-device`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | ID perangkat yang akan dihubungkan |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID"
+}
+```
+
+### Renew Device
+
+`POST https://api.kirimi.id/v1/renew-device`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | ID perangkat yang akan diperpanjang |
+| `package_id` | number | ya | ID paket untuk perpanjangan |
+| `voucher_code` | string | tidak | Kode voucher opsional |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "package_id": "PACKAGE-ID",
+  "voucher_code": "VOUCHER-CODE (optional)"
+}
+```
+
+### Device Status
+
+`POST https://api.kirimi.id/v1/device-status`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat untuk cek status |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE-ID",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+### Enhanced Device Status
+
+`POST https://api.kirimi.id/v1/device-status-enhanced`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat untuk status lengkap |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE-ID",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+### List Devices
+
+`POST https://api.kirimi.id/v1/list-devices`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `page` | number | tidak | Nomor halaman (default: 1) |
+| `limit` | number | tidak | Jumlah per halaman (default: 10) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "page": 1,
+  "limit": 10
+}
+```
+
+## WhatsApp Unofficial
+
+Mengirim pesan teks dan media via WhatsApp QR (unofficial). Endpoint ini otomatis fallback ke WABA bila perangkat punya WABA mapping aktif (hanya untuk pesan teks individual).
+
+### Send Message
+
+`POST https://api.kirimi.id/v1/send-message`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `receiver` | string | ya | Nomor WhatsApp penerima (format: 6281234567890). Bisa juga LID dengan format <angka>@lid, mis. 156204236030064@lid (lihat catatan LID di bawah) |
+| `message` | string | ya | Pesan teks (caption jika ada media_url) |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `media_url` | string | tidak | URL file media (gambar/video/audio/dokumen). Paket Lite, Basic, Pro |
+| `type` | string | tidak | Isi "sticker" untuk mengirim sticker. Wajib bersama media_url berisi file WebP (maks 1 MB; WABA: statis maks 100 KB, animasi maks 500 KB, 512x512). message/caption diabaikan. Error 400 sticker_must_be_webp jika bukan WebP; engine lama yang belum mendukung sticker akan menolak. |
+| `fileName` | string | tidak | Nama file kustom untuk media |
+| `enableTypingEffect` | boolean | tidak | Simulasi efek mengetik (default: true) |
+| `typingSpeedMs` | number | tidak | Durasi efek mengetik dalam ms (default: 350, range: 100-800) |
+| `quotedMessageId` | string | tidak | ID pesan yang akan di-reply/quote |
+| `mentions` | string[] | tidak | Khusus grup (receiver @g.us): nomor/JID yang ditandai, mis. ["628123456789"] (maks 1024, bisa juga string dipisah koma). Jika diisi, @nomor di teks tidak diparse lagi. |
+| `mention_all` | boolean | tidak | Khusus grup: tandai semua anggota grup (tag tersembunyi, teks tidak berubah). Alternatif: tulis @all atau @semua di pesan. |
+| `clientMsgId` | string | tidak | ID unik buatanmu sendiri (1-128 karakter: huruf, angka, titik, garis bawah, titik dua, strip). Bisa juga dikirim lewat header Idempotency-Key. Bikin request ini retry-safe selama 24 jam — lihat catatan di bawah. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "receiver": "6281234567890",
+  "message": "YOUR-MESSAGE",
+  "secret": "YOUR-SECRET-KEY",
+  "media_url": "MEDIA-URL (optional)",
+  "fileName": "FILE-NAME (optional)",
+  "enableTypingEffect": true,
+  "typingSpeedMs": 350,
+  "quotedMessageId": "MESSAGE-ID (optional)",
+  "clientMsgId": "YOUR-UNIQUE-ID (optional)"
+}
+```
+
+Catatan:
+
+- Mention grup: kirim ke grup (receiver berakhiran @g.us, hanya perangkat QR) dan tulis @all / @semua di pesan untuk menandai semua anggota, atau @628123456789 untuk orang tertentu. Atau pakai field mentions / mention_all. Contoh: curl -X POST https://api.kirimi.id/v1/send-message -H "Content-Type: application/json" -d '{"user_code":"YOUR-USER-CODE","device_id":"YOUR-DEVICE","secret":"YOUR-SECRET-KEY","receiver":"120363000000000000@g.us","message":"Halo @all, rapat jam 10","mention_all":true}'
+- Membalas pengirim @lid: jika field from di webhook pesan masuk berbentuk <angka>@lid, kirim nilai itu apa adanya sebagai receiver (jangan buang suffix @lid). Jika engine berhasil memetakan LID ke nomor, from sudah berupa nomor biasa dan bisa dipakai langsung. Tambahkan quotedMessageId (isi dengan msgId pesan masuk) agar balasan tampil sebagai reply/quote. Contoh: curl -X POST https://api.kirimi.id/v1/send-message -H "Content-Type: application/json" -d '{"user_code":"YOUR-USER-CODE","device_id":"YOUR-DEVICE","secret":"YOUR-SECRET-KEY","receiver":"156204236030064@lid","message":"Halo, terima kasih sudah menghubungi","quotedMessageId":"3EB0A1B2C3D4E5F60718"}'
+- Timeout klien: set timeout HTTP di sisimu minimal 120 detik. Pengiriman ke LID yang tidak valid/tidak ada bisa baru gagal setelah sekitar 70 detik (503 WA_SEND_TIMEOUT), dan API menunggu engine hingga 120 detik. Jangan retry tanpa clientMsgId.
+- Idempotency: kirim clientMsgId (atau header Idempotency-Key) supaya retry dari sisimu tidak mengirim pesan dobel. Key diingat 24 jam per perangkat.
+- Retry dengan key yang sama: masih diproses → 409 { code: "IDEMPOTENCY_IN_PROGRESS" }. Sudah selesai → response asli diulang + header `Idempotent-Replayed: true` (pesan TIDAK dikirim ulang). Gagal validasi (4xx) → boleh retry bebas. Timeout ke engine (hasil tidak diketahui) → 409 { code: "DELIVERY_UNKNOWN" }, jangan asal retry — cek dulu lewat /v1/message-status.
+- clientMsgId juga diteruskan ke webhook message.sent/message.ack/message.failed supaya gampang dicocokkan dengan sistemmu (lihat tab Webhook di detail perangkat).
+
+### Send Message Fast
+
+`POST https://api.kirimi.id/v1/send-message-fast`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `receiver` | string | ya | Nomor WhatsApp penerima (format: 6281234567890) |
+| `message` | string | ya | Pesan teks (caption jika ada media_url) |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `media_url` | string | tidak | URL file media |
+| `fileName` | string | tidak | Nama file kustom |
+| `quotedMessageId` | string | tidak | ID pesan yang akan di-reply/quote |
+| `mentions` | string[] | tidak | Khusus grup (receiver @g.us): nomor/JID yang ditandai, mis. ["628123456789"] (maks 1024, bisa juga string dipisah koma). Jika diisi, @nomor di teks tidak diparse lagi. |
+| `mention_all` | boolean | tidak | Khusus grup: tandai semua anggota grup (tag tersembunyi, teks tidak berubah). Alternatif: tulis @all atau @semua di pesan. |
+| `clientMsgId` | string | tidak | ID unik buatanmu sendiri (1-128 karakter: huruf, angka, titik, garis bawah, titik dua, strip). Bisa juga dikirim lewat header Idempotency-Key. Bikin request ini retry-safe selama 24 jam — lihat catatan di bawah. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "receiver": "6281234567890",
+  "message": "YOUR-MESSAGE",
+  "secret": "YOUR-SECRET-KEY",
+  "media_url": "MEDIA-URL (optional)",
+  "fileName": "FILE-NAME (optional)",
+  "quotedMessageId": "MESSAGE-ID (optional)",
+  "clientMsgId": "YOUR-UNIQUE-ID (optional)"
+}
+```
+
+Catatan:
+
+- Idempotency: sama seperti Send Message — kirim clientMsgId atau header Idempotency-Key. Lihat detail perilaku 409/replay di catatan endpoint Send Message.
+
+### Send Message (File Upload)
+
+`POST https://api.kirimi.id/v1/send-message-file`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `receiver` | string | ya | Nomor WhatsApp penerima (format: 6281234567890) |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `file` | file | ya | File yang dikirim (max 50MB). Content-Type: multipart/form-data |
+| `message` | string | tidak | Pesan/caption untuk file |
+| `type` | string | tidak | Isi "sticker" untuk mengirim file sebagai sticker. File harus WebP (maks 1 MB), caption/message diabaikan. Hanya perangkat QR (engine) yang mendukung upload sticker. |
+| `caption` | string | tidak | Caption media (alternatif message) |
+| `fileName` | string | tidak | Nama file kustom (default: nama asli file) |
+| `quotedMessageId` | string | tidak | ID pesan yang akan di-reply/quote |
+| `mentions` | string | tidak | Khusus grup (receiver @g.us): nomor/JID yang ditandai, mis. 628123456789,628987654321 atau array JSON (maks 1024). Jika diisi, @nomor di teks tidak diparse lagi. |
+| `mention_all` | boolean | tidak | Khusus grup: tandai semua anggota grup (tag tersembunyi, teks tidak berubah). Alternatif: tulis @all atau @semua di pesan. |
+| `clientMsgId` | string | tidak | ID unik buatanmu sendiri, dikirim sebagai form field biasa (bukan JSON). Bisa juga lewat header Idempotency-Key. Lihat catatan idempotency di endpoint Send Message. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "receiver": "6281234567890",
+  "message": "YOUR-MESSAGE (optional)",
+  "secret": "YOUR-SECRET-KEY",
+  "file": "<binary file>",
+  "fileName": "FILE-NAME (optional)",
+  "caption": "CAPTION (optional)",
+  "quotedMessageId": "MESSAGE-ID (optional)",
+  "clientMsgId": "YOUR-UNIQUE-ID (optional)"
+}
+```
+
+### Cek Status Pesan (clientMsgId)
+
+`POST https://api.kirimi.id/v1/message-status`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat yang dipakai saat kirim pesan |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `clientMsgId` | string | ya | clientMsgId yang dikirim saat memanggil Send Message / Send Message Fast / Send Message (File Upload) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "secret": "YOUR-SECRET-KEY",
+  "clientMsgId": "YOUR-UNIQUE-ID"
+}
+```
+
+Catatan:
+
+- Dipakai untuk cek hasil kirim sebelum retry, terutama setelah dapat 409 DELIVERY_UNKNOWN (timeout ke engine).
+- Respons 200: { clientMsgId, state, message_id, created_at, sent_at, delivered_at, read_at, error_message }. state salah satu dari: processing, sent, failed, unknown.
+- Hanya bisa menemukan pesan yang dikirim dengan clientMsgId. Data dicari sampai 7 hari ke belakang. 404 jika tidak ditemukan.
+
+### Start Call
+
+`POST https://api.kirimi.id/v1/start-call`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar. Harus perangkat Engine v2 dan sedang terhubung |
+| `receiver` | string | ya | Nomor WhatsApp penerima (format: 6281234567890). Satu nomor, grup tidak didukung |
+| `audio_url` | string | ya | URL http(s) publik ke file WAV yang diputar setelah panggilan dijawab. Format wajib: lihat catatan di bawah |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `ring_timeout` | number | tidak | Lama telepon berdering dalam detik, bilangan bulat 10-60 (default: 45) |
+| `repeat` | number | tidak | Berapa kali audio diputar, bilangan bulat 1-3 (default: 1) |
+| `clientMsgId` | string | tidak | ID unik buatanmu sendiri (1-128 karakter). Bisa juga lewat header Idempotency-Key. Mencegah telepon berdering dua kali saat kamu retry. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "receiver": "6281234567890",
+  "audio_url": "https://example.com/pengumuman.wav",
+  "secret": "YOUR-SECRET-KEY",
+  "ring_timeout": 45,
+  "repeat": 1,
+  "clientMsgId": "YOUR-UNIQUE-ID (optional)"
+}
+```
+
+Catatan:
+
+- Telepon suara WhatsApp yang memutar satu file audio begitu dijawab, lalu menutup sendiri. Hanya untuk perangkat Engine v2. Perangkat Engine v1 ditolak dengan HTTP 400 dan data.code ENGINE_NOT_SUPPORTED.
+- Format audio: WAV PCM 16-bit, mono, 16000 Hz, maksimal 60 detik dan 2 MB. URL harus bisa diakses publik tanpa login. Konversi dari format lain: ffmpeg -i input.mp3 -ac 1 -ar 16000 -c:a pcm_s16le output.wav
+- Respons sukses (HTTP 200) berarti panggilan sudah dimulai, bukan sudah dijawab. Hasil akhirnya dikirim lewat webhook call.result (aktifkan di tab Webhook detail perangkat, default aktif).
+- Kode error (data.code): CALL_IN_PROGRESS 409 device sedang menelepon · CALL_RATE_LIMITED 429 batas panggilan per device tercapai · CALL_LIMIT_REACHED 429 server sedang penuh · NUMBER_NOT_ON_WHATSAPP 400 nomor tidak terdaftar · SESSION_NOT_CONNECTED 409 device tidak terhubung · CALL_DISABLED 503 fitur dinonaktifkan · WA_TIMEOUT 503 WhatsApp tidak merespons · INVALID_MEDIA_URL 400 audio_url tidak bisa diakses · INVALID_REQUEST 400 format audio salah (message menjelaskan). Engine tidak merespons: HTTP 502.
+- Permintaan tidak di-retry otomatis. Kirim clientMsgId (atau header Idempotency-Key) supaya retry dari sisimu tidak membuat telepon berdering dua kali. Bila dapat 409 DELIVERY_UNKNOWN, panggilan mungkin sudah berjalan: tunggu webhook call.result sebelum mencoba lagi.
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "data": {
+    "call_id": "ABCD1234",
+    "status": "calling",
+    "device_id": "YOUR-DEVICE",
+    "receiver": "6281234567890"
+  },
+  "message": "Panggilan dimulai"
+}
+```
+
+Response gagal (contoh):
+
+```
+// HTTP 400, perangkat Engine v1
+{
+  "success": false,
+  "data": { "code": "ENGINE_NOT_SUPPORTED" },
+  "message": "Fitur telepon hanya tersedia untuk device di Engine v2"
+}
+
+// HTTP 409, device masih menelepon
+{
+  "success": false,
+  "data": { "code": "CALL_IN_PROGRESS" },
+  "message": "Device sedang melakukan panggilan lain"
+}
+```
+
+Webhook call.result:
+
+```
+{"event":"call.result","deviceId":"D-1","callId":"ABCD1234","to":"628123456789","outcome":"played","answeredAfterMs":8120,"durationMs":21040,"timestamp":1794000000}
+
+// outcome:
+// played               dijawab dan audio selesai diputar
+// not_answered         tidak dijawab
+// ended_before_answer  ditolak/sibuk sebelum dijawab
+// ended_while_playing  penerima menutup saat audio diputar
+// failed               gagal, lihat field error
+```
+
+### Send OTP Call
+
+`POST https://api.kirimi.id/v1/send-otp-call`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar. Harus perangkat Engine v2 dan sedang terhubung |
+| `receiver` | string | ya | Nomor WhatsApp penerima (format: 6281234567890). Satu nomor, grup tidak didukung |
+| `otp` | string | ya | Kode OTP yang dibacakan, 4-8 digit angka. Kirim sebagai string supaya angka 0 di depan tidak hilang |
+| `lang` | string | tidak | Bahasa suara: id (Bahasa Indonesia) atau en (English). Default: id |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `ring_timeout` | number | tidak | Lama telepon berdering dalam detik, bilangan bulat 10-60 (default: 45) |
+| `repeat` | number | tidak | Berapa kali pesan suara diputar, bilangan bulat 1-3 (default: 1). Satu putaran sudah menyebut kode dua kali |
+| `clientMsgId` | string | tidak | ID unik buatanmu sendiri (1-128 karakter). Bisa juga lewat header Idempotency-Key. Mencegah telepon berdering dua kali saat kamu retry. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "receiver": "6281234567890",
+  "otp": "482913",
+  "lang": "id",
+  "secret": "YOUR-SECRET-KEY",
+  "ring_timeout": 45,
+  "clientMsgId": "YOUR-UNIQUE-ID (optional)"
+}
+```
+
+Catatan:
+
+- Kirimi menelepon penerima lewat WhatsApp dan membacakan kode OTP dengan suara rekaman Kirimi: "Kode OTP kamu adalah 4 8 2 9 1 3. Saya ulangi, kode OTP kamu adalah 4 8 2 9 1 3." Kamu tidak perlu menyiapkan file audio.
+- Hanya untuk perangkat Engine v2. Perangkat Engine v1 ditolak dengan HTTP 400 dan data.code ENGINE_NOT_SUPPORTED.
+- Kode OTP dibuat dan diverifikasi di sistemmu sendiri. Kirimi hanya membacakannya dan tidak menyimpannya lebih dari 10 menit.
+- Respons sukses (HTTP 200) berarti panggilan sudah dimulai, bukan sudah dijawab. Hasil akhirnya dikirim lewat webhook call.result, sama seperti Start Call. Bila penerima tidak menjawab, kirim OTP lewat jalur lain (misalnya pesan WhatsApp).
+- Kode error sama dengan Start Call (CALL_IN_PROGRESS, CALL_RATE_LIMITED, NUMBER_NOT_ON_WHATSAPP, dan seterusnya). Kirim clientMsgId supaya retry tidak membuat telepon berdering dua kali.
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "data": {
+    "call_id": "ABCD1234",
+    "status": "calling",
+    "device_id": "YOUR-DEVICE",
+    "receiver": "6281234567890"
+  },
+  "message": "Panggilan dimulai"
+}
+```
+
+### Broadcast Message
+
+`POST https://api.kirimi.id/v1/broadcast-message`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `label` | string | ya | Label broadcast untuk identifikasi |
+| `numbers` | array | ya | Array nomor telepon penerima |
+| `message` | string | ya | Pesan teks (caption jika ada media_url) |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `delay` | number | tidak | Jeda antar pesan dalam detik. Nilai di bawah 30 otomatis dinaikkan ke 30, maksimal 3600 (default 30). |
+| `delayMin` | number | tidak | Batas bawah jeda acak antar pesan (detik). Minimum 30 berlaku sama. |
+| `delayMax` | number | tidak | Batas atas jeda acak antar pesan (detik), maksimal 3600. |
+| `media_url` | string | tidak | URL file media |
+| `fileName` | string | tidak | Nama file kustom |
+| `started_at` | string | tidak | Jadwal mulai broadcast (ISO format) |
+| `enableTypingEffect` | boolean | tidak | Simulasi efek mengetik (default: true) |
+| `typingSpeedMs` | number | tidak | Durasi efek mengetik (default: 350ms, range: 100-800ms) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "label": "BROADCAST-LABEL",
+  "numbers": [
+    "628123456789",
+    "628987654321"
+  ],
+  "message": "YOUR-MESSAGE",
+  "secret": "YOUR-SECRET-KEY",
+  "delay": 30,
+  "media_url": "MEDIA-URL (optional)",
+  "started_at": "2024-01-01T12:00:00.000Z (optional)",
+  "enableTypingEffect": true,
+  "typingSpeedMs": 350
+}
+```
+
+## WABA (Cloud API)
+
+Mengirim pesan via WhatsApp Business API resmi (Meta Cloud API) menggunakan template yang sudah di-approve Meta. WABA wajib pakai template untuk pesan business-initiated — akun kamu harus sudah punya WABA yang ter-connect di dashboard terlebih dahulu.
+
+### Send Template (WABA)
+
+`POST https://api.kirimi.id/v1/waba/send-message`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `waba_id` | string | ya | WhatsApp Business Account ID (bukan device_id). Ambil dari endpoint Daftar Akun WABA atau dashboard. Kirimi otomatis memakai nomor WABA primary yang aktif. |
+| `to` | string | ya | Nomor WhatsApp penerima (format: 6281234567890). Alias: phone, receiver. Tidak mendukung grup. |
+| `template_name` | string | ya | Nama template berstatus APPROVED (contoh: order_update). Kalau baru dibuat atau diubah di Meta, jalankan Sync Template dulu. Bila template punya beberapa bahasa, kirim juga parameter language. |
+| `language` | string | tidak | Kode bahasa template (contoh: "id", "en_US", "pt_BR"). Dipakai untuk memilih template dengan nama yang sama tapi bahasa berbeda. Kalau dikosongkan, Kirimi memakai template APPROVED yang tersimpan. Format salah ditolak HTTP 400; bahasa yang tidak ada ditolak sebagai template tidak ditemukan. Lihat bahasa yang tersedia lewat Detail Template. |
+| `variables` | array | tidak | Array isi variabel body, berurutan sesuai {{1}}, {{2}}, dst. Semua nilai dikirim sebagai teks. Untuk template named parameter ({{nama}}), urutan array mengikuti urutan kemunculan nama di body. Jumlahnya harus sama dengan jumlah variabel di template. |
+| `header` | object | tidak | WAJIB bila template punya header DOCUMENT, IMAGE, VIDEO, atau header TEXT dengan variabel. Field: type ("document"|"image"|"video"|"text"), link (URL https publik ke file), id (Meta media ID, alternatif link), filename (khusus document), text (khusus type text). Gambar WebP ditolak: pakai JPG atau PNG. Header TEXT statis tidak perlu dikirim. |
+| `buttons` | array | tidak | WAJIB bila template punya tombol URL dengan {{n}} di URL atau tombol Copy Code. Tiap item: { type: "url" | "copy_code", index: posisi tombol di template mulai dari 0, value: isi parameter }. Untuk url, value = bagian dinamis yang menggantikan {{1}} di URL (bukan URL penuh). Untuk copy_code, value = kode kupon. Tombol Quick Reply, telepon, dan URL statis tidak butuh parameter. Untuk tombol Flow, item opsional: { index, sub_type: "flow", flow_token?, flow_action_data? } (token dibuat otomatis bila kosong); lihat bagian WhatsApp Flow. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "waba_id": "123456789012345",
+  "to": "6281234567890",
+  "template_name": "order_update",
+  "variables": [
+    "John",
+    "INV-1001"
+  ],
+  "header": {
+    "type": "document",
+    "link": "https://example.com/invoice.pdf",
+    "filename": "invoice.pdf"
+  },
+  "buttons": [
+    {
+      "type": "url",
+      "index": 0,
+      "value": "INV-1001"
+    }
+  ]
+}
+```
+
+Catatan:
+
+- Hanya nomor WABA primary yang aktif yang dipakai, dan langganan akun harus aktif.
+- Response sukses (HTTP 200) berarti Meta MENERIMA permintaan (delivery_status: accepted), bukan sudah terkirim. Status akhir datang lewat webhook message.sent, message.ack, dan message.failed.
+- Error umum dari Meta: #131008 parameter wajib hilang (biasanya header media atau buttons belum dikirim, atau variabel kosong) · #132000 jumlah parameter tidak sama dengan template (jumlah variables lebih/kurang dari {{n}} di body) · #132001 template tidak ada atau belum APPROVED untuk bahasa tersebut · #131042 masalah pembayaran (metode bayar WABA belum diatur atau saldo habis di Meta Business Manager; bukan bug integrasi) · #131026 nomor penerima tidak bisa dihubungi atau bukan pengguna WhatsApp · #131047 di luar window 24 jam (pakai template).
+- Sebelum mengirim, Kirimi memeriksa header dan tombol dinamis terhadap definisi template dan langsung membalas HTTP 400 dengan petunjuk bila ada yang kurang. Jumlah variables TIDAK dicek di sisi Kirimi, jadi salah hitung baru ketahuan sebagai #132000 dari Meta.
+- Penerima yang sudah opt-out (STOP) dilewati, bukan dikirim. Nilai variables yang memuat konten terlarang ditolak (HTTP 400).
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "data": {
+    "message_id": "wamid.HBgNNjI4MTIzNDU2Nzg5MBUCABEYEjQ1...",
+    "delivery_status": "accepted",
+    "recipient_type": "individual",
+    "send_method": "waba",
+    "waba_id": "123456789012345",
+    "template_name": "order_update",
+    "variables": ["John", "INV-1001"],
+    "country_code": "ID",
+    "country_name": "Indonesia"
+  },
+  "message": "Pesan diterima Meta dan sedang dikirim. Status akhir (terkirim atau gagal) dilaporkan lewat webhook message.sent, message.ack, dan message.failed."
+}
+```
+
+Response gagal (contoh):
+
+```
+// HTTP 400, tombol dinamis belum dikirim
+{
+  "success": false,
+  "data": null,
+  "message": "URL button "Lacak Pesanan" butuh nilai dinamis. Sertakan di payload, mis. "buttons": [{ "type": "url", "index": 0, "value": "KODE_ATAU_PARAM" }]."
+}
+
+// HTTP 400, error dari Meta diteruskan apa adanya di message
+{
+  "success": false,
+  "data": null,
+  "message": "(#132000) Number of parameters does not match the expected number of params"
+}
+```
+
+Contoh PHP (Laravel Http client):
+
+```
+<?php
+
+use IlluminateSupportFacadesHttp;
+
+$response = Http::acceptJson()->post('https://api.kirimi.id/v1/waba/send-message', [
+    'user_code'     => env('KIRIMI_USER_CODE'),
+    'secret'        => env('KIRIMI_SECRET'),
+    'waba_id'       => env('KIRIMI_WABA_ID'),
+    'to'            => '6281234567890',
+    'template_name' => 'order_update',
+    // urutan = {{1}}, {{2}}; jumlahnya harus sama dengan template
+    'variables'     => ['John', 'INV-1001'],
+    // hanya bila template punya header media
+    'header'        => [
+        'type'     => 'document',
+        'link'     => 'https://example.com/invoice.pdf',
+        'filename' => 'invoice.pdf',
+    ],
+    // hanya bila template punya tombol URL dinamis / copy code
+    'buttons'       => [
+        ['type' => 'url', 'index' => 0, 'value' => 'INV-1001'],
+    ],
+]);
+
+if ($response->successful() && $response->json('success')) {
+    $messageId = $response->json('data.message_id');
+} else {
+    // pesan error (termasuk kode Meta seperti #131008) ada di message
+    logger()->error('Kirimi WABA gagal', [
+        'status'  => $response->status(),
+        'message' => $response->json('message'),
+    ]);
+}
+```
+
+Contoh PHP native (cURL):
+
+```
+<?php
+
+$payload = [
+    'user_code'     => 'YOUR-USER-CODE',
+    'secret'        => 'YOUR-SECRET-KEY',
+    'waba_id'       => 'YOUR-WABA-ID',
+    'to'            => '6281234567890',
+    'template_name' => 'hello_world',
+    'variables'     => ['John'],
+];
+
+$ch = curl_init('https://api.kirimi.id/v1/waba/send-message');
+curl_setopt_array($ch, [
+    CURLOPT_POST           => true,
+    CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+    CURLOPT_POSTFIELDS     => json_encode($payload),
+    CURLOPT_RETURNTRANSFER => true,
+]);
+$body = curl_exec($ch);
+$status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+curl_close($ch);
+
+print_r(json_decode($body, true));
+```
+
+## WABA — Balasan & Data
+
+Endpoint WABA di luar pengiriman template: membalas bebas teks dalam window 24 jam, melihat percakapan yang masih terbuka, dan menyegarkan status template dari Meta. Semuanya memakai waba_id, bukan device_id.
+
+### Daftar Akun WABA
+
+`POST https://api.kirimi.id/v1/waba/accounts`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+Catatan:
+
+- Response: { items: [{ waba_id, name, display_phone_number, phone_number_id, status, quality_rating }] }.
+- waba_id di sini adalah nilai yang dipakai endpoint WABA lain (send-message, reply, templates/sync, webhook subscribe).
+
+### Reply Bebas Teks (window 24 jam)
+
+`POST https://api.kirimi.id/v1/waba/messages/reply`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `waba_id` | string | ya | WABA ID akun WhatsApp Business kamu |
+| `to` | string | ya | Nomor tujuan yang menghubungi kamu lebih dulu. Tidak mendukung grup. |
+| `message` | object | ya | Objek pesan. type: text, image, document, audio, video, atau interactive. text → { type: "text", text: "..." }; media → { type: "image", media_url, caption, filename }. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "waba_id": "YOUR-WABA-ID",
+  "to": "6281234567890",
+  "message": {
+    "type": "text",
+    "text": "Terima kasih sudah menghubungi kami."
+  }
+}
+```
+
+### Daftar Percakapan Aktif
+
+`POST https://api.kirimi.id/v1/waba/conversations`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `limit` | number | tidak | Jumlah data per halaman, 1 sampai 200 (default 50) |
+| `page` | number | tidak | Nomor halaman (default 1) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "limit": 50,
+  "page": 1
+}
+```
+
+### Sync & Daftar Template
+
+`POST https://api.kirimi.id/v1/waba/templates/sync`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `waba_id` | string | ya | WABA ID yang templatenya ingin disegarkan dan didaftar. Batas 10 sync per jam. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "waba_id": "YOUR-WABA-ID"
+}
+```
+
+Catatan:
+
+- Endpoint untuk daftar template. Ia menarik template terbaru dari Meta lalu mengembalikan daftar template akun itu (nama, kategori, bahasa, status).
+- Daftar ini belum memuat isi template (body, header, tombol) maupun jumlah variabel. Untuk itu pakai endpoint Detail Template.
+- Hanya template berstatus APPROVED yang bisa dikirim lewat Send Template.
+- Karena dibatasi 10 kali per jam, simpan hasilnya di sistemmu dan jangan memanggil endpoint ini di setiap pengiriman.
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "data": {
+    "waba_id": "123456789012345",
+    "synced_count": 3,
+    "templates": [
+      { "name": "order_update", "category": "UTILITY", "language": "id", "status": "APPROVED" },
+      { "name": "promo_november", "category": "MARKETING", "language": "id", "status": "PENDING" },
+      { "name": "hello_world", "category": "UTILITY", "language": "en_US", "status": "APPROVED" }
+    ]
+  },
+  "message": "Sinkronisasi template berhasil"
+}
+```
+
+### Detail Template
+
+`POST https://api.kirimi.id/v1/waba/templates/detail`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `waba_id` | string | ya | WABA ID pemilik template |
+| `template_name` | string | ya | Nama template persis seperti di daftar template |
+| `language` | string | tidak | Kode bahasa (contoh: "id", "en_US"). Kalau dikosongkan, dipilih template berstatus APPROVED lebih dulu; bahasa lain terdaftar di available_languages. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "waba_id": "YOUR-WABA-ID",
+  "template_name": "order_update",
+  "language": "id"
+}
+```
+
+Catatan:
+
+- Dibaca dari salinan template yang tersimpan di Kirimi, tanpa memanggil Meta, jadi tidak memakai jatah sync. Jalankan Sync Template dulu bila template baru dibuat atau diubah.
+- body_variable_count = jumlah variabel unik di body, sama dengan panjang array variables yang harus dikirim. header_param bernilai "media" (header image/video/document wajib dikirim di header), "text" (header teks bervariabel), atau null. button_params_required menyebut index dan type tombol yang wajib dikirim di buttons.
+- Batas 60 permintaan per menit.
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "data": {
+    "waba_id": "123456789012345",
+    "name": "order_update",
+    "language": "id",
+    "category": "UTILITY",
+    "status": "APPROVED",
+    "available_languages": ["id", "en_US"],
+    "header": { "type": "HEADER", "format": "DOCUMENT", "text": null, "example": { "header_handle": ["https://..."] } },
+    "body": { "text": "Halo {{1}}, pesanan {{2}} sedang diproses.", "example": { "body_text": [["John", "INV-1001"]] } },
+    "footer": "Kirimi",
+    "buttons": [
+      { "index": 0, "type": "URL", "text": "Lacak Pesanan", "url": "https://toko.id/lacak/{{1}}", "example": ["https://toko.id/lacak/INV-1001"], "needs_param": true },
+      { "index": 1, "type": "QUICK_REPLY", "text": "Terima kasih", "url": null, "example": null, "needs_param": false }
+    ],
+    "body_variable_count": 2,
+    "header_param": "media",
+    "button_params_required": [{ "index": 0, "type": "url" }]
+  },
+  "message": "Detail template berhasil diambil"
+}
+```
+
+## WhatsApp Flow
+
+Kirim WhatsApp Flow (form interaktif) ke customer dari servermu sendiri. Cocok untuk booking, survey, order, dan lead form. Butuh WABA aktif, Flow berstatus PUBLISHED, dan paket yang menyertakan fitur Flow. Jawaban customer muncul di rekap Flow di dashboard.
+
+### Send Flow (window 24 jam)
+
+`POST https://api.kirimi.id/v1/waba/send-flow`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `waba_id` | string | ya | WhatsApp Business Account ID (bukan device_id). Flow harus milik WABA ini. |
+| `to` | string | ya | Nomor WhatsApp penerima (format: 6281234567890). Tidak mendukung grup. |
+| `flow_id` | string | ya | ID Flow dari Meta (terlihat di tab Flows pada detail akun WABA di dashboard). Status Flow harus PUBLISHED. |
+| `flow_cta` | string | ya | Teks tombol yang tampil di chat (maks 20 karakter). Contoh: "Mulai Booking". |
+| `header_text` | string | tidak | Teks header pesan (maks 60 karakter). |
+| `body_text` | string | ya | Teks body sebelum Flow dibuka (maks 1024 karakter). |
+| `footer_text` | string | tidak | Teks footer pesan (maks 60 karakter). |
+| `flow_action` | string | tidak | "navigate" (default) atau "data_exchange". Pakai data_exchange hanya bila Flow memakai endpoint data. |
+| `starting_screen` | string | tidak | ID screen awal Flow. Dipakai untuk flow_action navigate. |
+| `prefill_data` | object | tidak | Data awal untuk mengisi field form. Key harus sesuai nama variabel di screen Flow. |
+| `flow_token` | string | tidak | Token untuk menandai pengiriman ini. Kalau dikosongkan, Kirimi membuat sendiri dan mengembalikannya di response. |
+| `phone_number_id` | string | tidak | ID nomor WABA pengirim. Kalau dikosongkan, Kirimi memakai nomor primary yang aktif. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "waba_id": "123456789012345",
+  "to": "6281234567890",
+  "flow_id": "9876543210",
+  "flow_cta": "Mulai Booking",
+  "header_text": "Booking Salon",
+  "body_text": "Isi form berikut untuk memilih jadwal.",
+  "flow_action": "navigate",
+  "starting_screen": "WELCOME",
+  "prefill_data": {
+    "customer_name": "Ari"
+  }
+}
+```
+
+Catatan:
+
+- Hanya bisa dikirim dalam window 24 jam sejak pesan masuk terakhir dari customer. Di luar window, pakai template dengan tombol Flow (lihat bawah).
+- Flow harus berstatus PUBLISHED dan milik waba_id yang dikirim. Paket kamu harus menyertakan fitur Flow.
+- Response sukses: { success: true, message: "Flow terkirim", data: { message_id, flow_token, sent_at, to, waba_id } }. Simpan flow_token untuk mencocokkan jawaban customer dengan pengiriman ini.
+- Jawaban customer yang sudah mengisi Flow tampil di rekap Flow pada dashboard (detail akun WABA, tab Flows).
+- Pesan interaktif Flow yang dikirim lewat /v1/waba/messages/reply juga ikut dilacak di rekap Flow, dan response-nya menyertakan flow_token.
+
+Contoh curl:
+
+```
+curl -X POST https://api.kirimi.id/v1/waba/send-flow \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_code": "YOUR-USER-CODE",
+    "secret": "YOUR-SECRET-KEY",
+    "waba_id": "123456789012345",
+    "to": "6281234567890",
+    "flow_id": "9876543210",
+    "flow_cta": "Mulai Booking",
+    "body_text": "Isi form berikut untuk memilih jadwal.",
+    "starting_screen": "WELCOME"
+  }'
+```
+
+Response sukses:
+
+```
+{
+  "success": true,
+  "message": "Flow terkirim",
+  "data": {
+    "message_id": "wamid.HBgNNjI4MTIzNDU2Nzg5MBUCABEYEjQ1...",
+    "flow_token": "ft_8f2c1a9e",
+    "sent_at": "2026-11-09T10:00:00.000Z",
+    "to": "6281234567890",
+    "waba_id": "123456789012345"
+  }
+}
+```
+
+Di luar window 24 jam: template dengan tombol Flow:
+
+```
+# 1. Di dashboard: WABA > Template > Buat Template, tambah tombol "WhatsApp Flow"
+#    dan pilih Flow yang sudah PUBLISHED. Tunggu template APPROVED.
+# 2. Kirim lewat send-message memakai template_name:
+curl -X POST https://api.kirimi.id/v1/waba/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_code": "YOUR-USER-CODE",
+    "secret": "YOUR-SECRET-KEY",
+    "waba_id": "123456789012345",
+    "to": "6281234567890",
+    "template_name": "booking_flow",
+    "variables": ["Ari"],
+    "buttons": [
+      {
+        "index": 0,
+        "sub_type": "flow",
+        "flow_token": "booking-INV-1001",
+        "flow_action_data": { "customer_name": "Ari" }
+      }
+    ]
+  }'
+
+# buttons untuk tombol Flow bersifat opsional: kalau dihilangkan,
+# flow_token dibuat otomatis oleh Kirimi.
+```
+
+## OTP v2
+
+OTP dengan pengiriman via provider resmi Kirimi (bayar per OTP terkirim, potong saldo) atau via perangkat pribadi (gratis). Error: 402 saldo tidak cukup · 429 rate limit · 502 nomor tidak dapat dikirimi · 503 layanan provider gangguan
+
+### Send OTP — OTP Kirimi (whatsapp)
+
+`POST https://api.kirimi.id/v2/otp/send`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `phone` | string | ya | Nomor telepon penerima OTP (format 628xxx) |
+| `app_name` | string | tidak | Nama brand yang tampil di pesan OTP (default: "Kirimi.id") |
+| `method` | string | ya | "whatsapp" — dikirim via provider resmi Kirimi (alias lama: "waba") |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "phone": "6281234567890",
+  "app_name": "MyApp",
+  "method": "whatsapp"
+}
+```
+
+Catatan:
+
+- Dikirim lewat provider resmi Kirimi — tidak perlu langganan & tidak perlu nomor WA sendiri, template pesan ditentukan provider.
+- Biaya Rp 595 per OTP terkirim dipotong dari saldo; gagal kirim tidak dikenakan biaya.
+- Respons 200: { phone: "62812***", method: "whatsapp", cost: 595, expires_in: 5, message }
+- Error: 402 saldo tidak cukup · 429 rate limit · 502 nomor tidak dapat dikirimi · 503 provider gangguan
+
+### Send OTP — OTP WABA (waba_user)
+
+`POST https://api.kirimi.id/v2/otp/send`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `phone` | string | ya | Nomor telepon penerima OTP (format 628xxx) |
+| `app_name` | string | tidak | Nama brand yang tampil di pesan OTP (default: "Kirimi.id") |
+| `method` | string | ya | "waba_user" — dikirim via WABA + template AUTHENTICATION milik sendiri |
+| `waba_id` | string | ya | ID akun WABA yang terhubung di Kirimi |
+| `template_name` | string | ya | Nama template kategori AUTHENTICATION, status APPROVED, sudah Sync Template |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "phone": "6281234567890",
+  "app_name": "MyApp",
+  "method": "waba_user",
+  "waba_id": "WABA_ID",
+  "template_name": "otp_login"
+}
+```
+
+Catatan:
+
+- Butuh langganan aktif. Biaya Kirimi Rp 0, Meta menagih conversation Authentication ke WABA milik user.
+- Respons 200: { phone, method: "waba_user", cost: 0, expires_in: 5, message }
+- Error: 400 template bukan AUTHENTICATION/belum APPROVED/field kurang · 404 WABA tidak ditemukan · 403 langganan tidak aktif · kode error Meta diteruskan (mis. 429/401)
+
+### Send OTP — OTP Mandiri (device)
+
+`POST https://api.kirimi.id/v2/otp/send`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `phone` | string | ya | Nomor telepon penerima OTP (format 628xxx) |
+| `app_name` | string | tidak | Nama brand yang tampil di pesan OTP (default: "Kirimi.id") |
+| `method` | string | ya | "device" — dikirim lewat perangkat WA sendiri yang terhubung di Kirimi |
+| `device_id` | string | ya | ID device yang terhubung di Kirimi |
+| `custom_message` | string | tidak | Template pesan kustom, wajib mengandung {{otp}} (boleh {{app_name}}). 10-500 karakter |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "phone": "6281234567890",
+  "app_name": "MyApp",
+  "method": "device",
+  "device_id": "YOUR-DEVICE-ID",
+  "custom_message": "Kode OTP {{app_name}}: {{otp}}"
+}
+```
+
+Catatan:
+
+- Gratis. Butuh fitur otp_wa di paket dan perangkat harus berstatus connected.
+- Respons 200: { phone, method: "device", cost: 0, expires_in: 5, device_id, message }
+- Error: 400 device_id kosong/perangkat tidak connected/custom_message invalid · 403 fitur tidak tersedia di paket · 404 perangkat tidak ditemukan
+
+### Send OTP — OTP Telepon (device_call)
+
+`POST https://api.kirimi.id/v2/otp/send`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `phone` | string | ya | Nomor telepon penerima OTP (format 628xxx) |
+| `app_name` | string | tidak | Nama brand yang disebut saat kode dibacakan (default: "Kirimi.id") |
+| `method` | string | ya | "device_call" — menelepon lewat WhatsApp dari perangkat Engine v2 sendiri, kode dibacakan |
+| `device_id` | string | ya | ID device Engine v2 yang terhubung di Kirimi |
+| `lang` | string | tidak | Bahasa suara: "id" (default) atau "en" |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "phone": "6281234567890",
+  "app_name": "MyApp",
+  "method": "device_call",
+  "device_id": "YOUR-DEVICE-ID",
+  "lang": "id"
+}
+```
+
+Catatan:
+
+- Gratis. Butuh fitur otp_wa di paket dan perangkat Engine v2 berstatus connected. custom_message diabaikan.
+- Kode dibacakan dua kali. Kalau telepon tidak diangkat tidak ada fallback ke pesan teks; minta OTP baru untuk mengulang. Verifikasi tetap lewat Verify OTP.
+- Respons 200: { phone, method: "device_call", cost: 0, expires_in: 5, message, device_id, call_id }
+- Error: 400 device_id kosong/perangkat bukan Engine v2 (data.code ENGINE_NOT_SUPPORTED) · 403 fitur tidak tersedia di paket · 409 panggilan sedang berlangsung · 429 batas panggilan tercapai · 503 engine tidak tersedia
+
+### Verify OTP (v2)
+
+`POST https://api.kirimi.id/v2/otp/verify`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `phone` | string | ya | Nomor telepon penerima OTP |
+| `otp_code` | string | ya | Kode OTP 6 digit yang diterima |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "phone": "6281234567890",
+  "otp_code": "123456"
+}
+```
+
+## OTP v1 (Legacy)
+
+OTP versi 1 untuk backward compatibility. Disarankan migrasi ke OTP v2.
+
+### Generate OTP
+
+`POST https://api.kirimi.id/v1/generate-otp`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `phone` | string | ya | Nomor telepon penerima OTP |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `otpLength` | number | tidak | Panjang OTP (default: 8, range: 4-20) |
+| `otpType` | string | tidak | "numeric", "alphabetic", atau "alphanumeric" (default) |
+| `customOtpText` | string | tidak | Teks OTP kustom (4-20 karakter) |
+| `customOtpMessage` | string | tidak | Template pesan OTP kustom, harus mengandung {otp} |
+| `enableTypingEffect` | boolean | tidak | Simulasi efek mengetik (default: true) |
+| `typingSpeedMs` | number | tidak | Durasi efek mengetik (default: 350ms) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "phone": "6281234567890",
+  "secret": "YOUR-SECRET-KEY",
+  "otpLength": 8,
+  "otpType": "alphanumeric"
+}
+```
+
+### Validate OTP
+
+`POST https://api.kirimi.id/v1/validate-otp`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `device_id` | string | ya | ID perangkat terdaftar |
+| `phone` | string | ya | Nomor telepon penerima OTP |
+| `otp` | string | ya | Kode OTP yang diterima |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "device_id": "YOUR-DEVICE",
+  "phone": "6281234567890",
+  "otp": "OTP-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+## Paket
+
+Melihat daftar paket layanan yang tersedia.
+
+### List Packages
+
+`POST https://api.kirimi.id/v1/list-packages`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+## Webhook
+
+Berlangganan event perangkat atau WABA ke URL https milikmu (cocok untuk Zapier, Make, n8n, atau server sendiri). Setiap pengiriman membawa header X-Kirimi-Event, X-Kirimi-Event-Id, X-Kirimi-Timestamp, dan X-Kirimi-Signature.
+
+### Subscribe
+
+`POST https://api.kirimi.id/v1/webhook/subscribe`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | tidak | ID perangkat. Isi tepat salah satu: device_id atau waba_id. |
+| `waba_id` | string | tidak | WABA ID (lihat /v1/waba/accounts). Isi tepat salah satu: device_id atau waba_id. |
+| `delivery` | string | tidak | push (default) atau poll. poll tanpa target_url: event hanya direkam dan dibaca lewat /v1/webhook/events, tidak ada pengiriman. |
+| `target_url` | string | tidak | URL https penerima, maksimal 500 karakter. Wajib untuk delivery push, harus dikosongkan untuk poll. |
+| `events` | array | ya | Daftar nama event (maksimal 20). Nama yang valid mengikuti tab Webhook di detail perangkat atau WABA. |
+| `label` | string | tidak | Label bebas, maksimal 100 karakter |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "target_url": "https://example.com/kirimi-webhook",
+  "events": [
+    "message",
+    "message.sent"
+  ],
+  "label": "Zapier (optional)"
+}
+```
+
+Catatan:
+
+- Response berisi id dan secret langganan. Simpan secret-nya, dipakai untuk memverifikasi signature.
+- Subscribe ulang dengan target_url dan cakupan yang sama tidak membuat langganan baru. Maksimal 25 langganan aktif per akun.
+- delivery poll: subscribe ulang pada cakupan yang sama mengembalikan langganan poll yang sudah ada. Berguna untuk penerima tanpa URL https publik (mis. n8n polling).
+- Pengiriman dicoba ulang sampai 7 kali dalam sekitar 5 jam bila penerima gagal merespons 2xx. Event-Id yang sama dipakai di setiap percobaan, jadi pakai itu untuk dedup.
+
+Field conversation di event message:
+
+```
+{
+  "event": "message",
+  // ...field pesan lainnya
+  "conversation": {
+    "id": "CONVERSATION-ID",
+    "human_handling": false,
+    "assigned_team_id": null
+  }
+}
+// human_handling: true = tim sedang menangani, bot sebaiknya tidak membalas.
+// Kembali false saat CS menandai percakapan Selesai di halaman Chat atau lewat Release.
+// id bisa null dan human_handling false bila belum diketahui (mis. pesan pertama).
+// Panggil Status Percakapan sebelum membalas bila perlu kepastian.
+```
+
+### Unsubscribe
+
+`POST https://api.kirimi.id/v1/webhook/unsubscribe`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `id` | string | ya | ID langganan dari response subscribe atau list |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "id": "SUBSCRIPTION-ID"
+}
+```
+
+### List Subscriptions
+
+`POST https://api.kirimi.id/v1/webhook/list`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+Catatan:
+
+- Response: { items: [{ id, device_id, waba_id, target_url, delivery, events, label, status, created_at, last_event_at }] }. Secret langganan tidak pernah ikut dikembalikan.
+
+### Recent Events
+
+`POST https://api.kirimi.id/v1/webhook/events`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | tidak | ID perangkat. Isi tepat salah satu: device_id atau waba_id. |
+| `waba_id` | string | tidak | WABA ID. Isi tepat salah satu: device_id atau waba_id. |
+| `events` | array | tidak | Saring berdasarkan nama event |
+| `limit` | number | tidak | Jumlah event, 1 sampai 100 (default 20) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "events": [
+    "message"
+  ],
+  "limit": 20
+}
+```
+
+Catatan:
+
+- Dipakai sebagai contoh data saat menyiapkan otomasi. Isinya event terbaru yang sudah pernah terkirim ke langgananmu.
+
+## Percakapan
+
+Serahkan percakapan WhatsApp dari bot ke tim CS, cek siapa yang sedang menangani, kembalikan ke bot, serta jalankan makro, tambah catatan, atur kategori dan status CS. Cocok untuk bot n8n atau server sendiri. Butuh fitur Chat (mulai paket Basic).
+
+### Handoff ke Tim
+
+`POST https://api.kirimi.id/v1/conversations/handoff`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | Perangkat QR (D-xxx) atau phone_number_id untuk WABA |
+| `phone` | string | ya | Nomor pelanggan (format: 6281234567890). Awalan 0 otomatis jadi 62. |
+| `assignee_team_id` | number | tidak | ID anggota tim yang ditugaskan (lihat Daftar Anggota Tim). Isi salah satu: assignee_team_id atau assignee_email. |
+| `assignee_email` | string | tidak | Email anggota tim yang ditugaskan. Isi salah satu: assignee_team_id atau assignee_email. |
+| `note` | string | tidak | Catatan untuk tim, maksimal 1000 karakter. Muncul sebagai catatan kontak di halaman Chat. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "phone": "6281234567890",
+  "assignee_email": "cs@toko.com (optional)",
+  "note": "Pelanggan minta komplain, mohon ditangani (optional)"
+}
+```
+
+Catatan:
+
+- Setelah handoff, percakapan ditandai ditangani manusia (human_handling: true) dan AI Agent Kirimi di nomor yang sama ikut berhenti membalas. Bot kamu juga harus berhenti membalas.
+- Tanpa assignee, percakapan masuk antrean tim sesuai pengaturan routing akun, atau tim diberi notifikasi. Dengan assignee, anggota tim tersebut mendapat notifikasi.
+- Percakapan kembali ke bot otomatis saat CS menandainya Selesai di halaman Chat, atau lewat endpoint Release.
+- Idempotent: already: true bila percakapan sudah ditangani manusia, termasuk CS yang mengambil alih manual. Routing, notifikasi tim, dan alasan penanganan tidak diubah. Assignee baru yang berbeda tetap diterapkan dan diberi notifikasi.
+- Percakapan yang sudah Selesai atau Ditutup dibuka kembali (cs_status: open) supaya CS bisa menandainya Selesai lagi.
+- Error: 404 bila device_id tidak ditemukan, atau nomor belum pernah mengirim pesan (percakapan belum ada). 400 bila assignee tidak ditemukan atau tidak aktif, bila anggota tim tidak punya akses ke perangkat ini, bila nomor tidak valid (mengandung huruf), atau bila percakapan ditandai spam.
+- Perlu fitur Chat di paket (mulai Basic).
+
+Contoh response:
+
+```
+{
+  "success": true,
+  "message": "Percakapan diserahkan ke tim",
+  "data": {
+    "exists": true,
+    "conversation_id": "CONVERSATION-ID",
+    "device_id": "D-ABC123",
+    "phone": "6281234567890",
+    "human_handling": true,
+    "reason": "handoff",
+    "cs_status": "open",
+    "assigned_team_id": 12,
+    "assignee_name": "Budi",
+    "assigned_at": "2026-11-12T08:30:00.000Z",
+    "already": false
+  }
+}
+```
+
+### Release ke Bot
+
+`POST https://api.kirimi.id/v1/conversations/release`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | Perangkat QR (D-xxx) atau phone_number_id untuk WABA |
+| `phone` | string | ya | Nomor pelanggan (format: 6281234567890). Awalan 0 otomatis jadi 62. |
+| `note` | string | tidak | Catatan opsional |
+| `force` | boolean | tidak | true untuk tetap mengembalikan ke bot saat CS mengambil alih manual. Default false. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "phone": "6281234567890",
+  "note": "Sudah beres (optional)"
+}
+```
+
+Catatan:
+
+- Mengembalikan percakapan ke bot (human_handling: false). Penugasan dan status CS tidak diubah.
+- Idempotent: bila sudah ditangani bot, response tetap sukses dengan already: true.
+- Bila CS mengambil alih manual (bukan lewat handoff), response 409 "Percakapan sedang ditangani CS". Kirim force: true untuk tetap mengembalikan ke bot.
+- 400 bila percakapan ditandai spam (tidak bisa dilepas lewat API, meski force: true) atau nomor tidak valid.
+- Error 404 bila device_id tidak ditemukan atau percakapan belum ada. Perlu fitur Chat di paket (mulai Basic).
+
+### Status Percakapan
+
+`POST https://api.kirimi.id/v1/conversations/status`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | Perangkat QR (D-xxx) atau phone_number_id untuk WABA |
+| `phone` | string | ya | Nomor pelanggan (format: 6281234567890) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "phone": "6281234567890"
+}
+```
+
+Catatan:
+
+- human_handling: true berarti manusia sedang menangani, bot sebaiknya tidak membalas. reason (handoff, manual, spam, atau resolved) hanya terisi saat human_handling true, null bila bot aktif.
+- Bila nomor belum pernah mengirim pesan, response sukses dengan exists: false dan human_handling: false.
+- Panggil endpoint ini sebelum membalas bila perlu kepastian penuh, misalnya untuk pesan pertama dari pelanggan.
+- Perlu fitur Chat di paket (mulai Basic).
+
+Contoh response:
+
+```
+{
+  "success": true,
+  "message": "OK",
+  "data": {
+    "exists": true,
+    "conversation_id": "CONVERSATION-ID",
+    "device_id": "D-ABC123",
+    "phone": "6281234567890",
+    "human_handling": true,
+    "reason": "handoff",
+    "cs_status": "open",
+    "assigned_team_id": 12,
+    "assignee_name": "Budi",
+    "assigned_at": "2026-11-12T08:30:00.000Z"
+  }
+}
+```
+
+### Daftar Anggota Tim
+
+`POST https://api.kirimi.id/v1/team/assignees`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+Catatan:
+
+- Response: data berisi array { team_id, name, email } untuk anggota tim yang aktif. Pakai team_id atau email sebagai assignee di Handoff ke Tim.
+- Perlu fitur Chat di paket (mulai Basic).
+
+### Jalankan Makro
+
+`POST https://api.kirimi.id/v1/conversations/apply-macro`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `conversation_id` | string | tidak | ID percakapan (uuid). Ada di payload webhook pesan masuk: conversation.id. Isi ini, atau device_id + phone. |
+| `device_id` | string | tidak | Perangkat QR (D-xxx) atau phone_number_id untuk WABA. Dipakai bersama phone bila tanpa conversation_id. |
+| `phone` | string | tidak | Nomor pelanggan (format: 6281234567890). Dipakai bersama device_id bila tanpa conversation_id. |
+| `macro_id` | number | ya | ID makro chat (lihat Daftar Makro) |
+| `actor_name` | string | tidak | Nama pelaku yang tampil di catatan dan variabel makro, maksimal 100 karakter. Default "API". |
+| `idempotency_key` | string | tidak | Kunci unik 1 sampai 100 karakter, berlaku per percakapan dan per makro. Bila request yang sama diulang dengan kunci yang sama, balasan dari makro tidak terkirim dobel. Aksi lain (catatan, kategori, status, assign) tetap dijalankan ulang, jadi catatan bisa tercatat dua kali. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "conversation_id": "CONVERSATION-ID (atau device_id + phone)",
+  "macro_id": 12,
+  "actor_name": "Bot Toko (optional)",
+  "idempotency_key": "order-1001-followup (optional)"
+}
+```
+
+Catatan:
+
+- Menjalankan makro yang sudah dibuat di halaman Chat (balas, catatan, kategori, penugasan, status) pada satu percakapan. Aksi dijalankan berurutan.
+- Target percakapan: isi conversation_id, atau device_id + phone. Bila keduanya diisi, harus menunjuk percakapan yang sama (400 "conversation_id tidak cocok dengan device_id/phone").
+- conversation_id tidak valid: 400 "conversation_id tidak valid". Device bukan milikmu: 404 "Device tidak ditemukan". Nomor belum pernah mengirim pesan: 404 "Percakapan belum ada (belum pernah ada pesan dari nomor ini)".
+- macro_id wajib angka positif (400 "macro_id diperlukan"). 404 "Makro tidak ditemukan", 400 bila makro tidak punya aksi.
+- Bila satu aksi gagal, aksi sesudahnya dilewati (skipped) dan response HTTP 422 dengan data.ok: false. Tiap elemen results berisi index, type (send_reply, add_note, set_category, set_status, assign), status (ok, failed, atau skipped) dan message. Contoh: lewat API, penugasan ke anggota tim pada chat privat selalu gagal karena kamu tidak bisa mengonfirmasi akses privat.
+- Hati-hati loop: makro dengan aksi balas yang dipicu webhook pesan keluar bisa memicu dirinya sendiri. Saring pesan dari kamu sendiri (is_from_me) di alurmu.
+- Perlu fitur Chat di paket (mulai Basic).
+
+Contoh response sukses (200):
+
+```
+{
+  "success": true,
+  "message": "Makro "Follow up" dijalankan",
+  "data": {
+    "macro_id": 12,
+    "ok": true,
+    "results": [
+      { "index": 0, "type": "send_reply", "status": "ok", "message": "Balasan terkirim" },
+      { "index": 1, "type": "set_category", "status": "ok", "message": "Kategori: Lead" }
+    ]
+  }
+}
+```
+
+Contoh response sebagian gagal (422):
+
+```
+{
+  "success": false,
+  "message": "Makro "Follow up" berhenti: Chat ini privat. Tambahkan anggota ini ke daftar yang boleh melihat chat ini?",
+  "data": {
+    "macro_id": 12,
+    "ok": false,
+    "results": [
+      { "index": 0, "type": "send_reply", "status": "ok", "message": "Balasan terkirim" },
+      { "index": 1, "type": "assign", "status": "failed", "message": "Chat ini privat. Tambahkan anggota ini ke daftar yang boleh melihat chat ini?" },
+      { "index": 2, "type": "set_status", "status": "skipped", "message": "Dilewati karena aksi sebelumnya gagal" }
+    ]
+  }
+}
+```
+
+### Tambah Catatan
+
+`POST https://api.kirimi.id/v1/conversations/add-note`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `conversation_id` | string | tidak | ID percakapan (uuid), dari payload webhook: conversation.id. Isi ini, atau device_id + phone. |
+| `device_id` | string | tidak | Perangkat QR (D-xxx) atau phone_number_id untuk WABA. Dipakai bersama phone. |
+| `phone` | string | tidak | Nomor pelanggan (format: 6281234567890). Dipakai bersama device_id. |
+| `text` | string | ya | Isi catatan, 1 sampai 2000 karakter |
+| `actor_name` | string | tidak | Nama pelaku yang tampil di catatan, maksimal 100 karakter. Default "API". |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "conversation_id": "CONVERSATION-ID (atau device_id + phone)",
+  "text": "Pelanggan minta dihubungi besok pagi",
+  "actor_name": "Bot Toko (optional)"
+}
+```
+
+Catatan:
+
+- Menambah catatan internal di thread percakapan. Catatan hanya terlihat oleh tim di halaman Chat, tidak dikirim ke pelanggan.
+- Target percakapan: conversation_id, atau device_id + phone. Aturan error sama dengan Jalankan Makro.
+- Response: data berisi { conversation_id, message_id, status }. 400 bila text kosong atau lebih dari 2000 karakter, atau actor_name lebih dari 100 karakter.
+- Perlu fitur Chat di paket (mulai Basic).
+
+### Atur Kategori
+
+`POST https://api.kirimi.id/v1/conversations/set-category`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `conversation_id` | string | tidak | ID percakapan (uuid), dari payload webhook: conversation.id. Isi ini, atau device_id + phone. |
+| `device_id` | string | tidak | Perangkat QR (D-xxx) atau phone_number_id untuk WABA. Dipakai bersama phone. |
+| `phone` | string | tidak | Nomor pelanggan (format: 6281234567890). Dipakai bersama device_id. |
+| `category_id` | string | null | ya | ID kategori (uuid, lihat Daftar Kategori), atau null untuk menghapus kategori. Key ini wajib ada. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "conversation_id": "CONVERSATION-ID (atau device_id + phone)",
+  "category_id": "CATEGORY-ID (atau null untuk menghapus)"
+}
+```
+
+Catatan:
+
+- Mengatur kategori percakapan. Kirim category_id: null untuk melepas kategori. Response: data berisi { conversation_id, category_id, category_name }. 400 "Kategori tidak ditemukan" bila kategori bukan milik akunmu.
+- 400 "category_id wajib (uuid, atau null untuk menghapus kategori)" bila key tidak ada atau bukan uuid/null.
+- Target percakapan: conversation_id, atau device_id + phone. Aturan error sama dengan Jalankan Makro.
+- Perlu fitur Chat di paket (mulai Basic).
+
+### Atur Status CS
+
+`POST https://api.kirimi.id/v1/conversations/set-cs-status`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `conversation_id` | string | tidak | ID percakapan (uuid), dari payload webhook: conversation.id. Isi ini, atau device_id + phone. |
+| `device_id` | string | tidak | Perangkat QR (D-xxx) atau phone_number_id untuk WABA. Dipakai bersama phone. |
+| `phone` | string | tidak | Nomor pelanggan (format: 6281234567890). Dipakai bersama device_id. |
+| `status` | string | ya | Salah satu: open, pending, resolved, closed |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "conversation_id": "CONVERSATION-ID (atau device_id + phone)",
+  "status": "resolved"
+}
+```
+
+Catatan:
+
+- Mengubah status CS percakapan. 400 "Status tidak valid" bila di luar open, pending, resolved, closed.
+- changed: true bila status berubah. Bila status sudah sama, response tetap sukses (message "Status tidak berubah") dengan changed: false dan tidak ada perubahan.
+- Target percakapan: conversation_id, atau device_id + phone. Aturan error sama dengan Jalankan Makro.
+- Perlu fitur Chat di paket (mulai Basic).
+
+Contoh response:
+
+```
+{
+  "success": true,
+  "message": "Status diperbarui",
+  "data": {
+    "conversation_id": "CONVERSATION-ID",
+    "status": "resolved",
+    "changed": true
+  }
+}
+```
+
+### Daftar Makro
+
+`POST https://api.kirimi.id/v1/chat-macros/list`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+Catatan:
+
+- Response: data berisi array { id, name, action_count } diurutkan berdasarkan nama. Pakai id sebagai macro_id di Jalankan Makro.
+- Perlu fitur Chat di paket (mulai Basic).
+
+### Daftar Kategori
+
+`POST https://api.kirimi.id/v1/chat-categories/list`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY"
+}
+```
+
+Catatan:
+
+- Response: data berisi array { id, name } diurutkan berdasarkan nama. Pakai id sebagai category_id di Atur Kategori.
+- Perlu fitur Chat di paket (mulai Basic).
+
+## Kontak
+
+Menyimpan, membaca, dan mengecek kontak satu per satu atau bulk.
+
+### Save Contact
+
+`POST https://api.kirimi.id/v1/save-contact`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `nama` | string | ya | Nama kontak |
+| `nomor` | string | ya | Nomor telepon (format: 6281234567890) |
+| `device_id` | string | tidak | ID perangkat yang dikaitkan dengan kontak ini |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "nama": "John Doe",
+  "nomor": "628123456789",
+  "device_id": "YOUR-DEVICE-ID"
+}
+```
+
+### Get Contacts
+
+`POST https://api.kirimi.id/v1/get-contacts`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | ID perangkat QR yang terhubung. Hanya perangkat QR; WABA/Cloud API tidak bisa membaca kontak telepon. |
+| `refresh` | boolean | tidak | Default false. Jika true, kontak dibaca ulang dari buku telepon di HP (maksimal sekali per 10 menit per perangkat). |
+| `page` | number | tidak | Halaman, mulai dari 1 (default 1) |
+| `limit` | number | tidak | Jumlah kontak per halaman, 1-1000 (default 100) |
+| `saved_only` | boolean | tidak | Default false. Jika true, hanya kontak yang tersimpan di buku telepon (saved=true). |
+| `search` | string | tidak | Cari berdasarkan nama atau nomor (tidak peka huruf besar/kecil) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "refresh": false,
+  "page": 1,
+  "limit": 100,
+  "saved_only": true,
+  "search": "budi"
+}
+```
+
+Catatan:
+
+- Hanya untuk perangkat QR. WABA/Cloud API tidak bisa membaca kontak telepon.
+- refresh=true membaca ulang buku telepon dari HP (maksimal sekali per 10 menit per perangkat); respons memuat resynced=true jika benar-benar dibaca ulang.
+- saved=false berarti name adalah nama profil WhatsApp milik kontak tersebut, bukan nama dari buku telepon. saved=true berarti nama dari buku telepon. Kontak diurutkan berdasarkan nama.
+- Contoh respons: {"success":true,"data":{"device_id":"YOUR-DEVICE-ID","total":1,"page":1,"limit":100,"resynced":false,"contacts":[{"phone":"628123456789","name":"Budi","saved":true}]},"message":"OK"}
+
+### Check Number (Cek Nomor WhatsApp)
+
+`POST https://api.kirimi.id/v1/check-number`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `device_id` | string | ya | ID perangkat QR yang terhubung. WABA/Cloud API tidak bisa mengecek nomor. |
+| `phones` | array | ya | Daftar nomor yang dicek, 1-50 nomor per permintaan. Format 08xxx, 62xxx, atau +62xxx; nomor ganda digabung. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "phones": [
+    "6281234567890",
+    "081298765432"
+  ]
+}
+```
+
+Catatan:
+
+- Mengecek apakah nomor terdaftar di WhatsApp. Hasil per nomor: registered true/false; null berarti WhatsApp tidak menjawab (coba lagi nanti).
+- Hasil disimpan 24 jam. Nomor yang sama dalam 24 jam dijawab dari simpanan (cached=true) dan tidak dihitung ke batas harian.
+- Batas: 3 permintaan per menit dan 1000 nomor per perangkat per hari (reset 00:00 WIB, dibagi dengan fitur Cek nomor WhatsApp di halaman Kontak). Melewati batas harian menghasilkan HTTP 429.
+- Risiko: WhatsApp bisa membatasi nomor yang mengecek ribuan nomor dalam waktu singkat. Pakai nomor yang sudah lama dipakai, dan beri jeda antar permintaan.
+- Nomor yang formatnya tidak valid dikembalikan di invalid dan tidak dihitung. Perangkat belum terhubung menghasilkan HTTP 409.
+- Contoh respons: {"success":true,"data":{"device_id":"YOUR-DEVICE-ID","results":[{"phone":"6281234567890","registered":true,"jid":"6281234567890@s.whatsapp.net","is_business":false,"cached":false}],"invalid":[]},"message":"OK"}
+
+### Bulk Save Contacts
+
+`POST https://api.kirimi.id/v1/save-contacts-bulk`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `contacts` | array | ya | Array objek kontak berisi nama dan nomor. Maksimal 1000 kontak per permintaan. |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "device_id": "YOUR-DEVICE-ID",
+  "contacts": [
+    {
+      "nama": "John",
+      "nomor": "628123456789"
+    },
+    {
+      "nama": "Jane",
+      "nomor": "628987654321"
+    }
+  ]
+}
+```
+
+## Deposit
+
+Mengelola deposit dan pembayaran via Midtrans.
+
+### Create Deposit
+
+`POST https://api.kirimi.id/v1/create-deposit`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `nominal` | number | ya | Jumlah deposit dalam IDR (minimum: 100) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "nominal": 50000
+}
+```
+
+### Deposit Status
+
+`POST https://api.kirimi.id/v1/deposit-status`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `ref` | string | ya | Deposit reference ID |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "ref": "DEPOSIT-REF"
+}
+```
+
+### Cancel Deposit
+
+`POST https://api.kirimi.id/v1/cancel-deposit`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `ref` | string | ya | Deposit reference ID (harus status unpaid) |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "ref": "DEPOSIT-REF"
+}
+```
+
+### List Deposits
+
+`POST https://api.kirimi.id/v1/list-deposits`
+
+| Parameter | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `user_code` | string | ya | Kode pengguna dari akun Kirimi |
+| `secret` | string | ya | Kunci rahasia untuk autentikasi |
+| `page` | number | tidak | Nomor halaman (default: 1) |
+| `limit` | number | tidak | Jumlah per halaman (default: 10) |
+| `status` | string | tidak | Filter status: unpaid, paid, expired, cancelled |
+
+Contoh body:
+
+```json
+{
+  "user_code": "YOUR-USER-CODE",
+  "secret": "YOUR-SECRET-KEY",
+  "page": 1,
+  "limit": 10,
+  "status": "unpaid (optional)"
+}
+```
+
+---
+
+Disalin dari dokumentasi API Kirimi pada 2026-11-23.
+Sumber terbaru: https://kirimi.id/docs
