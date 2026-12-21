@@ -26,6 +26,7 @@ import {
   Menu,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Plus,
   ArrowUpRight,
   Smartphone,
@@ -39,11 +40,18 @@ import {
   Package,
   Shield,
   Sliders,
-  Activity
+  SlidersHorizontal,
+  Activity,
+  PanelLeftClose,
+  PanelLeftOpen,
+  UserCircle2,
+  Camera,
+  Wifi
 } from 'lucide-react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
   UserAccount,
+  AvatarGender,
   Transaction,
   TransactionJenis,
   Employee,
@@ -65,10 +73,13 @@ import KirimiNotificationPanel, { normalizeReceiverPreview } from './components/
 import MySqlMigrationModal from './components/MySqlMigrationModal';
 import PayslipModal from './components/PayslipModal';
 import ChangePasswordModal from './components/ChangePasswordModal';
+import AvatarPickerModal from './components/AvatarPickerModal';
+import AccountAvatar, { normalizeAvatarGender } from './components/AccountAvatar';
 import AssetManagement from './components/AssetManagement';
 import AccountManagementPanel from './components/AccountManagementPanel';
 import AppSettingsPanel from './components/AppSettingsPanel';
-import MonitoringDashboard from './components/MonitoringDashboard';
+import MonitoringDashboard, { MonitoringSubTab } from './components/MonitoringDashboard';
+import MikrotikSessionPanel, { MikrotikSubTab } from './components/MikrotikSessionPanel';
 import type { ExportableUserAccount } from './utils/mysqlExport';
 import { formatPeriodeBulan, generatePayslipPdf, normalizeEmployeeWa } from './utils/payslipPdf';
 import { normalizeDate, getTodayStr } from './utils';
@@ -96,6 +107,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 const AUTH_SESSION_STORAGE_KEY = 'hyperboost_auth_session';
 const ACTIVE_TAB_STORAGE_KEY = 'hyperboost_active_tab';
+const SIDEBAR_HIDDEN_STORAGE_KEY = 'hyperboost_sidebar_hidden';
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
 interface StoredAuthSession {
@@ -130,6 +142,7 @@ export default function App() {
   const [isVerifyingAuth, setIsVerifyingAuth] = useState(false);
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [isAvatarPickerOpen, setIsAvatarPickerOpen] = useState(false);
 
   // Backend Server Connection state (supports AI Studio Preview -> https://hyperboost.my.id/keuangan)
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => getSavedApiBaseUrl());
@@ -207,6 +220,7 @@ export default function App() {
     'hutang',
     'staf',
     'asset',
+    'mikrotik-session',
     'wa-setting',
     'account-management',
     'app-settings'
@@ -222,8 +236,47 @@ export default function App() {
     return 'ringkasan';
   });
   const [tabDirection, setTabDirection] = useState<number>(1);
+  const [monitoringSubTab, setMonitoringSubTab] = useState<MonitoringSubTab>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('hyperboost_monitoring_subtab');
+      if (saved === 'dashboard' || saved === 'rules') return saved;
+    }
+    return 'dashboard';
+  });
+  const [mikrotikSubTab, setMikrotikSubTab] = useState<MikrotikSubTab>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('hyperboost_mikrotik_subtab');
+      if (saved === 'monitoring' || saved === 'contacts' || saved === 'rules') return saved;
+    }
+    return 'monitoring';
+  });
+  const [expandedSidebarMenus, setExpandedSidebarMenus] = useState<Record<string, boolean>>(() => ({
+    monitoring: true,
+    'mikrotik-session': true
+  }));
+
+  const handleSelectMonitoringSubTab = (subTab: MonitoringSubTab) => {
+    setMonitoringSubTab(subTab);
+    try {
+      localStorage.setItem('hyperboost_monitoring_subtab', subTab);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSelectMikrotikSubTab = (subTab: MikrotikSubTab) => {
+    setMikrotikSubTab(subTab);
+    try {
+      localStorage.setItem('hyperboost_mikrotik_subtab', subTab);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const handleSwitchTab = (nextTab: DashboardTabId) => {
+    if (nextTab === 'monitoring' || nextTab === 'mikrotik-session') {
+      setExpandedSidebarMenus((prev) => ({ ...prev, [nextTab]: true }));
+    }
     if (nextTab === activeDashboardTab) return;
     const currentIdx = TAB_ORDER.indexOf(activeDashboardTab);
     const nextIdx = TAB_ORDER.indexOf(nextTab);
@@ -246,8 +299,26 @@ export default function App() {
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
   const [isMySqlExportOpen, setIsMySqlExportOpen] = useState(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isDesktopSidebarHidden, setIsDesktopSidebarHidden] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem(SIDEBAR_HIDDEN_STORAGE_KEY) === 'true';
+    }
+    return false;
+  });
   const [isNotifPopoverOpen, setIsNotifPopoverOpen] = useState(false);
   const [overviewPage, setOverviewPage] = useState(1);
+
+  const toggleDesktopSidebar = () => {
+    setIsDesktopSidebarHidden((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_HIDDEN_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   // Per-employee WhatsApp number & status cache + payslip breakdown snapshots
   const [employeeWaMap, setEmployeeWaMap] = useState<Record<string, { noWa: string; status?: string }>>(() => {
@@ -1265,7 +1336,7 @@ export default function App() {
       }
 
       const elapsedIdle = Date.now() - (Number(parsed.lastActivityAt) || 0);
-      if (elapsedIdle >= IDLE_TIMEOUT_MS) {
+      if (elapsedIdle >= IDLE_TIMEOUT_MS && !isMonitoringUser(parsed.user)) {
         localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
         setIsRestoringSession(false);
         setAuthError('Sesi berakhir otomatis karena tidak ada aktivitas selama 10 menit.');
@@ -1302,12 +1373,14 @@ export default function App() {
         const data = rawText ? JSON.parse(rawText) : null;
         if (res.ok && data?.success && data.user && !cancelled) {
           const restoredRole = data.user.role || 'User';
+          const activeToken = data.renewedToken || parsed.token;
           const restoredUser: UserAccount = {
             id: data.user.id,
             username: data.user.username,
             role: restoredRole,
             cabang: data.user.cabang || 'Default',
             defaultWaReceiver: data.user.defaultWaReceiver || undefined,
+            avatarGender: normalizeAvatarGender(data.user.avatarGender),
             permissions: resolveAccountPermissions(restoredRole, data.user.permissions),
             isActive: data.user.isActive !== false
           };
@@ -1315,11 +1388,11 @@ export default function App() {
           if (data.appSettings) {
             applyAppSettingsPublic(data.appSettings, false);
           }
-          setAuthToken(parsed.token);
+          setAuthToken(activeToken);
           setCurrentUser(restoredUser);
           setNeedsBootstrap(false);
-          persistAuthSession(parsed.token, restoredUser);
-          await loadAccountWaSettings(restoredUser, parsed.token);
+          persistAuthSession(activeToken, restoredUser);
+          await loadAccountWaSettings(restoredUser, activeToken);
           if (Array.isArray(data.waLogs)) {
             setWaDeliveryLogs(data.waLogs);
           }
@@ -1351,9 +1424,47 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isLoggedIn, serverTimeOffsetMs]);
 
-  // 10-minute idle auto-logout watchdog + cross-tab session sync
+  // 10-minute idle auto-logout watchdog + cross-tab session sync (Monitoring role stays standby ON)
   useEffect(() => {
-    if (!isLoggedIn) return;
+    if (!isLoggedIn || !currentUser) return;
+
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === AUTH_SESSION_STORAGE_KEY && !e.newValue) {
+        handleLogout('manual');
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
+
+    // Role Monitoring stays standby ON without 10-minute idle logout unless logged out by user
+    if (isMonitoringUser(currentUser)) {
+      const keepAliveInterval = window.setInterval(async () => {
+        if (!authToken) return;
+        try {
+          const res = await fetch(buildApiUrl('api/auth/me'), {
+            headers: { Authorization: `Bearer ${authToken}` }
+          });
+          if (res.status === 401) {
+            handleLogout('manual');
+            return;
+          }
+          if (res.ok) {
+            const data = await res.json();
+            const nextToken = data?.renewedToken || authToken;
+            if (nextToken !== authToken) {
+              setAuthToken(nextToken);
+            }
+            persistAuthSession(nextToken, currentUser);
+          }
+        } catch {
+          // ignore transient network failure so standby monitoring stays active
+        }
+      }, 8 * 60 * 1000);
+
+      return () => {
+        window.removeEventListener('storage', onStorageSync);
+        window.clearInterval(keepAliveInterval);
+      };
+    }
 
     const recordActivity = () => {
       const now = Date.now();
@@ -1408,13 +1519,7 @@ export default function App() {
         checkIdleExpiry();
       }
     };
-    const onStorageSync = (e: StorageEvent) => {
-      if (e.key === AUTH_SESSION_STORAGE_KEY && !e.newValue) {
-        handleLogout('manual');
-      }
-    };
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('storage', onStorageSync);
 
     const idleInterval = window.setInterval(checkIdleExpiry, 15_000);
 
@@ -1607,6 +1712,7 @@ export default function App() {
           role: loggedRole,
           cabang: data.user.cabang || 'Default',
           defaultWaReceiver: data.user.defaultWaReceiver || undefined,
+          avatarGender: normalizeAvatarGender(data.user.avatarGender),
           permissions: resolveAccountPermissions(loggedRole, data.user.permissions),
           isActive: data.user.isActive !== false
         };
@@ -2058,7 +2164,37 @@ export default function App() {
     setNotifications(prev => prev.map(n => n.id === id ? { ...n, isRead: true } : n));
   };
 
+  const handleRenewMonitoringToken = React.useCallback(
+    (nextToken: string) => {
+      if (!nextToken || nextToken === authToken) return;
+      setAuthToken(nextToken);
+      if (currentUser) {
+        persistAuthSession(nextToken, currentUser);
+      }
+    },
+    [authToken, currentUser]
+  );
+
+  const handleAvatarGenderUpdated = (nextGender: AvatarGender) => {
+    if (!currentUser) return;
+    const updatedUser: UserAccount = {
+      ...currentUser,
+      avatarGender: normalizeAvatarGender(nextGender)
+    };
+    setCurrentUser(updatedUser);
+    if (authToken) {
+      persistAuthSession(authToken, updatedUser);
+    }
+    pushNotification('Avatar Profil Diperbarui', 'Icon akun Anda berhasil disesuaikan dan tersimpan.', 'success');
+  };
+
   const handleLogout = (reason: 'manual' | 'idle' = 'manual') => {
+    if (reason === 'manual' && authToken) {
+      void fetch(buildApiUrl('api/auth/logout'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` }
+      }).catch(() => {});
+    }
     try {
       localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
     } catch {
@@ -2079,6 +2215,7 @@ export default function App() {
     setAccountWaConfig(DEFAULT_WA_CONFIG);
     setWaDeliveryLogs([]);
     setIsChangePasswordOpen(false);
+    setIsAvatarPickerOpen(false);
     if (reason === 'idle') {
       setAuthError('Sesi berakhir otomatis karena tidak ada aktivitas selama 10 menit.');
       pushNotification(
@@ -2434,14 +2571,15 @@ export default function App() {
     id: DashboardTabId;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
-    permKey: 'monitoring' | 'dasbor' | 'mutasiKas' | 'bukuHutang' | 'dataKaryawan' | 'assetBarang';
+    permKey: 'monitoring' | 'dasbor' | 'mutasiKas' | 'bukuHutang' | 'dataKaryawan' | 'assetBarang' | 'mikrotikSession';
   }> = [
     { id: 'monitoring', label: 'Monitoring Cabang', icon: Activity, permKey: 'monitoring' },
     { id: 'ringkasan', label: 'Dasbor', icon: LayoutDashboard, permKey: 'dasbor' },
     { id: 'kas', label: 'Mutasi Kas', icon: Receipt, permKey: 'mutasiKas' },
     { id: 'hutang', label: 'Buku Hutang', icon: Scale, permKey: 'bukuHutang' },
     { id: 'staf', label: 'Data Karyawan', icon: Users, permKey: 'dataKaryawan' },
-    { id: 'asset', label: 'Asset Barang', icon: Package, permKey: 'assetBarang' }
+    { id: 'asset', label: 'Asset Barang', icon: Package, permKey: 'assetBarang' },
+    { id: 'mikrotik-session', label: 'Mikrotik Session', icon: Wifi, permKey: 'mikrotikSession' }
   ];
 
   const dashboardTabs = allDashboardTabs.filter((tab) =>
@@ -2502,20 +2640,31 @@ export default function App() {
   const renderSidebarContent = (isMobile = false) => (
     <div className="flex flex-col h-full justify-between px-4 py-6 text-white select-none overflow-y-auto">
       <div className="space-y-6">
-        {/* Brand Header matching reference Finance mark */}
-        <div className="flex items-center justify-between px-2">
+        {/* Brand Header & Circular Account Avatar (clickable to change gender avatar) */}
+        <div className="flex items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-full bg-white/15 border border-white/25 flex items-center justify-center shrink-0 shadow-xs overflow-hidden">
-              {websiteLogoFullUrl ? (
-                <img src={websiteLogoFullUrl} alt={appSettingsPublic.appName} className="w-full h-full object-cover" />
-              ) : (
-                <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
-                  <circle cx="12" cy="12" r="9" fill="#d9f99d" />
-                  <path d="M12 3A9 9 0 0 1 21 12H12V3Z" fill="#5b16f5" />
-                  <path d="M12 21A9 9 0 0 1 3 12H12V21Z" fill="#facc15" />
-                </svg>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setIsAvatarPickerOpen(true);
+                if (isMobile) setIsMobileSidebarOpen(false);
+              }}
+              title="Klik untuk ganti icon / avatar gender akun"
+              aria-label="Ganti avatar profil akun"
+              className="relative group rounded-full shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+            >
+              <AccountAvatar
+                avatarGender={currentUser?.avatarGender}
+                username={currentUser?.username}
+                websiteLogoUrl={websiteLogoFullUrl}
+                preferLogoOnDefault
+                size="sm"
+                className="ring-2 ring-white/25 group-hover:ring-white/70 transition-all"
+              />
+              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-white text-[#4c13e3] flex items-center justify-center shadow-xs opacity-90 group-hover:scale-110 transition-transform">
+                <Camera className="w-2.5 h-2.5" />
+              </span>
+            </button>
             <div className="min-w-0">
               <p className="text-base font-extrabold tracking-tight text-white leading-none truncate">
                 {appSettingsPublic.appName || 'Finance'}
@@ -2526,14 +2675,24 @@ export default function App() {
             </div>
           </div>
 
-          {isMobile && (
+          {isMobile ? (
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(false)}
               aria-label="Tutup menu samping"
-              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={toggleDesktopSidebar}
+              title="Sembunyikan menu samping (Full Display)"
+              aria-label="Sembunyikan menu samping"
+              className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white/90 hover:text-white cursor-pointer shrink-0 transition-colors"
+            >
+              <PanelLeftClose className="w-4 h-4" />
             </button>
           )}
         </div>
@@ -2547,33 +2706,159 @@ export default function App() {
             {dashboardTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeDashboardTab === tab.id;
+              const subItems: Array<{
+                id: string;
+                label: string;
+                icon: React.ComponentType<{ className?: string }>;
+                isSelected: boolean;
+                onSelect: () => void;
+              }> =
+                tab.id === 'monitoring'
+                  ? [
+                      {
+                        id: 'dashboard',
+                        label: 'Dasbor Monitoring',
+                        icon: LayoutDashboard,
+                        isSelected: isActive && monitoringSubTab === 'dashboard',
+                        onSelect: () => {
+                          handleSelectMonitoringSubTab('dashboard');
+                          handleSwitchTab('monitoring');
+                          if (isMobile) setIsMobileSidebarOpen(false);
+                        }
+                      },
+                      {
+                        id: 'rules',
+                        label: 'Peraturan Monitoring',
+                        icon: SlidersHorizontal,
+                        isSelected: isActive && monitoringSubTab === 'rules',
+                        onSelect: () => {
+                          handleSelectMonitoringSubTab('rules');
+                          handleSwitchTab('monitoring');
+                          if (isMobile) setIsMobileSidebarOpen(false);
+                        }
+                      }
+                    ]
+                  : tab.id === 'mikrotik-session'
+                  ? [
+                      {
+                        id: 'monitoring',
+                        label: 'Monitoring PPPoE',
+                        icon: Activity,
+                        isSelected: isActive && mikrotikSubTab === 'monitoring',
+                        onSelect: () => {
+                          handleSelectMikrotikSubTab('monitoring');
+                          handleSwitchTab('mikrotik-session');
+                          if (isMobile) setIsMobileSidebarOpen(false);
+                        }
+                      },
+                      {
+                        id: 'contacts',
+                        label: 'Kontak & Import WA',
+                        icon: MessageSquare,
+                        isSelected: isActive && mikrotikSubTab === 'contacts',
+                        onSelect: () => {
+                          handleSelectMikrotikSubTab('contacts');
+                          handleSwitchTab('mikrotik-session');
+                          if (isMobile) setIsMobileSidebarOpen(false);
+                        }
+                      },
+                      {
+                        id: 'rules',
+                        label: 'Peraturan Monitoring',
+                        icon: SlidersHorizontal,
+                        isSelected: isActive && mikrotikSubTab === 'rules',
+                        onSelect: () => {
+                          handleSelectMikrotikSubTab('rules');
+                          handleSwitchTab('mikrotik-session');
+                          if (isMobile) setIsMobileSidebarOpen(false);
+                        }
+                      }
+                    ]
+                  : [];
+              const hasSubMenu = subItems.length > 0;
+              const isExpanded = hasSubMenu && Boolean(expandedSidebarMenus[tab.id]);
+
               return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    handleSwitchTab(tab.id);
-                    if (isMobile) setIsMobileSidebarOpen(false);
-                  }}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`relative w-full flex items-center gap-3 min-h-[44px] px-4 py-2.5 rounded-full text-xs font-semibold transition-colors cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
-                    isActive ? 'text-[#4c13e3]' : 'text-white/85 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  {isActive && (
-                    <motion.span
-                      layoutId={isMobile ? 'sidebarActivePillMobile' : 'sidebarActivePillDesktop'}
-                      transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                      className="absolute inset-0 bg-white rounded-full shadow-sm -z-0"
-                    />
+                <div key={tab.id} className="space-y-1">
+                  <div className="relative flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSwitchTab(tab.id);
+                        if (isMobile && !hasSubMenu) setIsMobileSidebarOpen(false);
+                      }}
+                      aria-current={isActive ? 'page' : undefined}
+                      className={`relative w-full flex items-center gap-3 min-h-[44px] ${
+                        hasSubMenu ? 'pl-4 pr-10' : 'px-4'
+                      } py-2.5 rounded-full text-xs font-semibold transition-colors cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 whitespace-nowrap ${
+                        isActive ? 'text-[#4c13e3]' : 'text-white/85 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      {isActive && (
+                        <motion.span
+                          layoutId={isMobile ? 'sidebarActivePillMobile' : 'sidebarActivePillDesktop'}
+                          transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                          className="absolute inset-0 bg-white rounded-full shadow-sm -z-0"
+                        />
+                      )}
+                      <Icon
+                        className={`relative z-10 w-4 h-4 shrink-0 ${
+                          isActive ? 'text-[#4c13e3]' : 'text-white/80'
+                        }`}
+                      />
+                      <span className="relative z-10 truncate">{tab.label}</span>
+                    </button>
+
+                    {hasSubMenu && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedSidebarMenus((prev) => ({
+                            ...prev,
+                            [tab.id]: !prev[tab.id]
+                          }))
+                        }
+                        aria-expanded={isExpanded}
+                        aria-label={`${isExpanded ? 'Sembunyikan' : 'Tampilkan'} sub-menu ${tab.label}`}
+                        className={`absolute right-2 z-20 p-1.5 rounded-full transition-colors cursor-pointer ${
+                          isActive
+                            ? 'text-[#4c13e3] hover:bg-indigo-100/80'
+                            : 'text-white/75 hover:text-white hover:bg-white/15'
+                        }`}
+                      >
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                            isExpanded ? 'rotate-0' : '-rotate-90'
+                          }`}
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  {hasSubMenu && isExpanded && (
+                    <div className="ml-4 pl-3 border-l border-white/20 space-y-0.5 py-0.5">
+                      {subItems.map((sub) => {
+                        const SubIcon = sub.icon;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={sub.onSelect}
+                            aria-current={sub.isSelected ? 'page' : undefined}
+                            className={`w-full flex items-center gap-2.5 min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-semibold transition-colors cursor-pointer text-left whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+                              sub.isSelected
+                                ? 'bg-white/20 text-white shadow-xs'
+                                : 'text-white/75 hover:text-white hover:bg-white/10'
+                            }`}
+                          >
+                            <SubIcon className="w-3.5 h-3.5 shrink-0 opacity-90" />
+                            <span className="truncate">{sub.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                  <Icon
-                    className={`relative z-10 w-4 h-4 shrink-0 ${
-                      isActive ? 'text-[#4c13e3]' : 'text-white/80'
-                    }`}
-                  />
-                  <span className="relative z-10 truncate">{tab.label}</span>
-                </button>
+                </div>
               );
             })}
           </nav>
@@ -2674,6 +2959,18 @@ export default function App() {
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsAvatarPickerOpen(true);
+                if (isMobile) setIsMobileSidebarOpen(false);
+              }}
+              className="w-full flex items-center gap-3 min-h-[42px] px-4 py-2.5 rounded-full text-xs font-semibold text-white/90 hover:text-white hover:bg-white/12 transition-colors cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+            >
+              <UserCircle2 className="w-4 h-4 shrink-0 text-pink-200" />
+              <span className="truncate">Avatar Profil</span>
+            </button>
 
             <button
               type="button"
@@ -3009,8 +3306,13 @@ export default function App() {
         ) : (
           /* DYNAMIC AUTHORIZED FINANCE BOARD WITH LEFT VIOLET SIDEBAR */
           <div id="authorized-applet-view" className="min-h-screen flex">
-            {/* Desktop Fixed Violet Sidebar */}
-            <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 z-40 bg-gradient-to-b from-[#5b16f5] via-[#4c13e3] to-[#3c0ecc] shadow-xl">
+            {/* Desktop Fixed Violet Sidebar (Collapsible for Full Display) */}
+            <aside
+              aria-hidden={isDesktopSidebarHidden}
+              className={`hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 z-40 bg-gradient-to-b from-[#5b16f5] via-[#4c13e3] to-[#3c0ecc] shadow-xl transition-transform duration-300 ease-out ${
+                isDesktopSidebarHidden ? 'lg:-translate-x-full lg:pointer-events-none' : 'lg:translate-x-0'
+              }`}
+            >
               {renderSidebarContent(false)}
             </aside>
 
@@ -3038,11 +3340,19 @@ export default function App() {
               )}
             </AnimatePresence>
 
-            {/* Main Content Shell */}
-            <div className="flex-1 lg:pl-64 min-w-0 flex flex-col">
+            {/* Main Content Shell (expands cleanly when desktop sidebar is hidden) */}
+            <div
+              className={`flex-1 min-w-0 flex flex-col transition-[padding] duration-300 ease-out ${
+                isDesktopSidebarHidden ? 'lg:pl-0' : 'lg:pl-64'
+              }`}
+            >
               {/* Top Welcome + Search + Notifications Header */}
               <header className="sticky top-0 z-30 bg-[#f4f5fa]/90 dark:bg-[#090d16]/90 backdrop-blur-md border-b border-slate-200/70 dark:border-slate-800/80 px-4 sm:px-6 lg:px-8 py-4">
-                <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+                <div
+                  className={`${
+                    isDesktopSidebarHidden ? 'max-w-full' : 'max-w-7xl'
+                  } mx-auto flex flex-wrap items-center justify-between gap-3`}
+                >
                   <div className="flex items-center gap-3 min-w-0">
                     <button
                       type="button"
@@ -3051,6 +3361,27 @@ export default function App() {
                       className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 shadow-xs cursor-pointer shrink-0"
                     >
                       <Menu className="w-5 h-5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleDesktopSidebar}
+                      title={isDesktopSidebarHidden ? 'Tampilkan menu samping' : 'Sembunyikan menu samping (Full Display)'}
+                      aria-label={isDesktopSidebarHidden ? 'Tampilkan menu samping' : 'Sembunyikan menu samping'}
+                      className={`hidden lg:inline-flex items-center justify-center gap-2 h-10 rounded-xl border shadow-xs cursor-pointer shrink-0 transition-colors ${
+                        isDesktopSidebarHidden
+                          ? 'px-3 bg-[#5b16f5] hover:bg-[#4c13e3] border-[#5b16f5] text-white text-xs font-bold'
+                          : 'w-10 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:text-[#5b16f5] dark:hover:text-indigo-400'
+                      }`}
+                    >
+                      {isDesktopSidebarHidden ? (
+                        <>
+                          <PanelLeftOpen className="w-4 h-4" />
+                          <span>Tampilkan Menu</span>
+                        </>
+                      ) : (
+                        <PanelLeftClose className="w-4 h-4" />
+                      )}
                     </button>
 
                     <div className="min-w-0">
@@ -3172,18 +3503,29 @@ export default function App() {
                       </AnimatePresence>
                     </div>
 
-                    {/* User Avatar Initials */}
-                    <div
-                      title={`${currentUser?.username} (${currentUser?.role})`}
-                      className="w-10 h-10 rounded-full bg-gradient-to-br from-[#5b16f5] to-[#4338ca] text-white font-bold text-xs flex items-center justify-center shadow-xs shrink-0"
+                    {/* Clickable User Avatar (opens Gender Avatar Picker) */}
+                    <button
+                      type="button"
+                      onClick={() => setIsAvatarPickerOpen(true)}
+                      title={`${currentUser?.username} (${currentUser?.role}) — Klik untuk ubah avatar gender`}
+                      aria-label="Ubah avatar profil akun"
+                      className="rounded-full shrink-0 cursor-pointer ring-2 ring-transparent hover:ring-[#5b16f5]/50 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5b16f5]"
                     >
-                      {(currentUser?.username || 'HB').slice(0, 2).toUpperCase()}
-                    </div>
+                      <AccountAvatar
+                        avatarGender={currentUser?.avatarGender}
+                        username={currentUser?.username}
+                        size="md"
+                      />
+                    </button>
                   </div>
                 </div>
               </header>
 
-              <main className="flex-1 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 max-w-7xl w-full mx-auto space-y-5 sm:space-y-6">
+              <main
+                className={`flex-1 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 ${
+                  isDesktopSidebarHidden ? 'max-w-full' : 'max-w-7xl'
+                } w-full mx-auto space-y-5 sm:space-y-6`}
+              >
                 <AndroidInstallBanner />
 
                 {/* SMOOTH ANIMATED TAB PANELS */}
@@ -3201,10 +3543,13 @@ export default function App() {
                     >
                       <MonitoringDashboard
                         authToken={authToken}
+                        activeSubTab={monitoringSubTab}
+                        onChangeSubTab={handleSelectMonitoringSubTab}
                         onSessionExpired={() => {
                           handleLogout();
                           pushNotification('Sesi Kedaluwarsa', 'Silakan masuk kembali untuk melanjutkan.', 'warning');
                         }}
+                        onTokenRenewed={handleRenewMonitoringToken}
                         onNotify={pushNotification}
                       />
                     </motion.div>
@@ -4443,6 +4788,33 @@ export default function App() {
                 </motion.div>
               )}
 
+              {activeDashboardTab === 'mikrotik-session' && currentUser && canAccessMenu(currentUser, 'mikrotikSession') && (
+                <motion.div
+                  key="tab-mikrotik-session"
+                  custom={tabDirection}
+                  variants={tabPanelVariants}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                  id="mikrotik-session-section"
+                >
+                  <MikrotikSessionPanel
+                    authToken={authToken}
+                    currentCabang={currentUser.cabang}
+                    isSuperadmin={isSuperadmin}
+                    canManage={canPerformAction(currentUser, 'manageMikrotik')}
+                    activeSubTab={mikrotikSubTab}
+                    onChangeSubTab={handleSelectMikrotikSubTab}
+                    onSessionExpired={() => {
+                      handleLogout();
+                      pushNotification('Sesi Kedaluwarsa', 'Silakan masuk kembali untuk melanjutkan.', 'warning');
+                    }}
+                    onNotify={pushNotification}
+                  />
+                </motion.div>
+              )}
+
               {activeDashboardTab === 'wa-setting' && currentUser && canAccessMenu(currentUser, 'waSetting') && (
                 <motion.div
                   key="tab-wa-setting"
@@ -4537,6 +4909,17 @@ export default function App() {
                 currentUser={currentUser}
                 authToken={authToken}
                 onSuccess={(msg) => pushNotification('Password Diperbarui', msg, 'success')}
+              />
+            )}
+
+            {currentUser && (
+              <AvatarPickerModal
+                isOpen={isAvatarPickerOpen}
+                onClose={() => setIsAvatarPickerOpen(false)}
+                currentUser={currentUser}
+                authToken={authToken}
+                websiteLogoUrl={websiteLogoFullUrl}
+                onUpdated={handleAvatarGenderUpdated}
               />
             )}
 

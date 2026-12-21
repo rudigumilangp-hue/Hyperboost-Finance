@@ -14,9 +14,16 @@ import {
   RefreshCw,
   AlertTriangle
 } from 'lucide-react';
-import { AccountActionPermissions, AccountMenuPermissions, AccountPermissions, ManagedUserAccount } from '../types';
+import {
+  AccountActionPermissions,
+  AccountMenuPermissions,
+  AccountPermissions,
+  AvatarGender,
+  ManagedUserAccount
+} from '../types';
 import { buildApiUrl } from '../utils/apiClient';
 import { getDefaultPermissionsForRole } from '../utils/permissions';
+import AccountAvatar, { AVATAR_GENDER_OPTIONS, normalizeAvatarGender } from './AccountAvatar';
 
 interface AccountManagementPanelProps {
   authToken: string;
@@ -31,6 +38,7 @@ const MENU_PERMISSION_LABELS: Array<{ key: keyof AccountMenuPermissions; label: 
   { key: 'bukuHutang', label: 'Buku Hutang' },
   { key: 'dataKaryawan', label: 'Data Karyawan' },
   { key: 'assetBarang', label: 'Asset Barang' },
+  { key: 'mikrotikSession', label: 'Mikrotik Session (PPPoE & IP Static)' },
   { key: 'waSetting', label: 'Whatsapp API Setting' }
 ];
 
@@ -41,6 +49,7 @@ const ACTION_PERMISSION_LABELS: Array<{ key: keyof AccountActionPermissions; lab
   { key: 'manageDebts', label: 'Catat & Bayar Buku Hutang' },
   { key: 'manageAssets', label: 'Tambah / Edit / Hapus Asset Barang' },
   { key: 'disposeAssets', label: 'Tindak Lanjut Barang Rusak (Jual / Musnah)' },
+  { key: 'manageMikrotik', label: 'Kelola Koneksi API Mikrotik' },
   { key: 'exportMysql', label: 'Export / Migrasi MySQL' }
 ];
 
@@ -63,6 +72,7 @@ export default function AccountManagementPanel({
   const [selectedExistingBranch, setSelectedExistingBranch] = useState('');
   const [customNewBranch, setCustomNewBranch] = useState('');
   const [newDefaultWa, setNewDefaultWa] = useState('');
+  const [newAvatarGender, setNewAvatarGender] = useState<AvatarGender>('default');
   const [newPermissions, setNewPermissions] = useState<AccountPermissions>(() =>
     getDefaultPermissionsForRole('Admin')
   );
@@ -73,6 +83,7 @@ export default function AccountManagementPanel({
   const [editRole, setEditRole] = useState<'Superadmin' | 'Admin' | 'User' | 'Monitoring'>('Admin');
   const [editCabang, setEditCabang] = useState('');
   const [editDefaultWa, setEditDefaultWa] = useState('');
+  const [editAvatarGender, setEditAvatarGender] = useState<AvatarGender>('default');
   const [editIsActive, setEditIsActive] = useState(true);
   const [editNewPassword, setEditNewPassword] = useState('');
   const [editPermissions, setEditPermissions] = useState<AccountPermissions>(() =>
@@ -83,6 +94,69 @@ export default function AccountManagementPanel({
   // Delete Modal state
   const [deleteTarget, setDeleteTarget] = useState<ManagedUserAccount | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Monitoring Cabang visible branches rule (Superadmin only)
+  const [monAllBranches, setMonAllBranches] = useState<string[]>([]);
+  const [monVisibleBranches, setMonVisibleBranches] = useState<string[]>([]);
+  const [isLoadingMonSettings, setIsLoadingMonSettings] = useState(false);
+  const [isSavingMonSettings, setIsSavingMonSettings] = useState(false);
+
+  const loadMonitoringBranchRule = async () => {
+    setIsLoadingMonSettings(true);
+    try {
+      const res = await fetch(buildApiUrl('api/monitoring/settings'), {
+        headers: { Authorization: `Bearer ${authToken}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setMonAllBranches(Array.isArray(data.allBranches) ? data.allBranches : []);
+        setMonVisibleBranches(Array.isArray(data.visibleBranches) ? data.visibleBranches : []);
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setIsLoadingMonSettings(false);
+    }
+  };
+
+  const handleToggleMonBranch = (branchName: string) => {
+    setMonVisibleBranches((prev) =>
+      prev.includes(branchName) ? prev.filter((b) => b !== branchName) : [...prev, branchName]
+    );
+  };
+
+  const handleSaveMonitoringBranchRule = async (overrideList?: string[]) => {
+    const nextList = overrideList ?? monVisibleBranches;
+    setIsSavingMonSettings(true);
+    try {
+      const res = await fetch(buildApiUrl('api/monitoring/settings'), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`
+        },
+        body: JSON.stringify({ visibleBranches: nextList })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        onNotify('Gagal Simpan Peraturan', data.message || 'Tidak dapat menyimpan cabang Monitoring.', 'warning');
+        return;
+      }
+      setMonAllBranches(Array.isArray(data.allBranches) ? data.allBranches : monAllBranches);
+      setMonVisibleBranches(Array.isArray(data.visibleBranches) ? data.visibleBranches : nextList);
+      onNotify(
+        'Peraturan Monitoring Tersimpan',
+        nextList.length === 0
+          ? 'Dashboard Monitoring Cabang kini menampilkan saldo semua cabang.'
+          : `Dashboard Monitoring Cabang kini hanya menampilkan: ${nextList.join(', ')}.`,
+        'success'
+      );
+    } catch (err: any) {
+      onNotify('Kendala Jaringan', err?.message || 'Gagal menghubungi server.', 'warning');
+    } finally {
+      setIsSavingMonSettings(false);
+    }
+  };
 
   const loadAccounts = async () => {
     setIsLoading(true);
@@ -111,6 +185,7 @@ export default function AccountManagementPanel({
 
   useEffect(() => {
     void loadAccounts();
+    void loadMonitoringBranchRule();
   }, []);
 
   const stats = useMemo(() => {
@@ -188,6 +263,7 @@ export default function AccountManagementPanel({
           role: newRole,
           cabang: targetBranch,
           defaultWaReceiver: newDefaultWa.trim(),
+          avatarGender: newAvatarGender,
           permissions: newPermissions,
           isActive: true
         })
@@ -206,6 +282,7 @@ export default function AccountManagementPanel({
       setNewUsername('');
       setNewPassword('');
       setNewDefaultWa('');
+      setNewAvatarGender('default');
       setCustomNewBranch('');
       setBranchMode('existing');
       await loadAccounts();
@@ -230,6 +307,7 @@ export default function AccountManagementPanel({
     setEditRole(normalizedRole);
     setEditCabang(acc.cabang);
     setEditDefaultWa(acc.defaultWaReceiver || '');
+    setEditAvatarGender(normalizeAvatarGender(acc.avatarGender));
     setEditIsActive(acc.isActive !== false);
     setEditNewPassword('');
     setEditPermissions(acc.permissions || getDefaultPermissionsForRole(normalizedRole));
@@ -251,6 +329,7 @@ export default function AccountManagementPanel({
           role: editRole,
           cabang: editCabang.trim() || editingAccount.cabang,
           defaultWaReceiver: editDefaultWa.trim(),
+          avatarGender: editAvatarGender,
           isActive: editIsActive,
           permissions: editPermissions,
           ...(editNewPassword.trim() ? { newPassword: editNewPassword.trim() } : {})
@@ -411,6 +490,27 @@ export default function AccountManagementPanel({
             </div>
           </div>
 
+          {/* Gender Avatar Selection for New Account */}
+          <div className="flex flex-wrap items-center gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <AccountAvatar avatarGender={newAvatarGender} username={newUsername || 'HB'} size="md" />
+            <div className="flex-1 min-w-[200px] space-y-1">
+              <label className="block font-semibold text-slate-700 dark:text-slate-300">
+                Avatar Gender Akun (Icon Sidebar)
+              </label>
+              <select
+                value={newAvatarGender}
+                onChange={(e) => setNewAvatarGender(normalizeAvatarGender(e.target.value))}
+                className="w-full sm:max-w-xs min-h-[38px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-xl font-semibold text-slate-900 dark:text-slate-100 cursor-pointer"
+              >
+                {AVATAR_GENDER_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.group} — {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           {/* Branch Picker vs Create New Branch */}
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -470,24 +570,41 @@ export default function AccountManagementPanel({
             <div className="p-4 rounded-xl bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-2.5">
               <p className="font-bold text-slate-800 dark:text-slate-200">Hak Akses Menu Samping</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {MENU_PERMISSION_LABELS.map((m) => (
-                  <label key={m.key} className="flex items-center gap-2 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      disabled={newRole === 'Superadmin'}
-                      checked={newRole === 'Superadmin' ? true : newPermissions.menus[m.key]}
-                      onChange={(e) =>
-                        setNewPermissions((prev) => ({
-                          ...prev,
-                          menus: { ...prev.menus, [m.key]: e.target.checked }
-                        }))
-                      }
-                      className="rounded border-slate-300 text-[#5b16f5] w-4 h-4 cursor-pointer"
-                    />
-                    <span className="text-slate-700 dark:text-slate-300 font-medium">{m.label}</span>
-                  </label>
-                ))}
+                {MENU_PERMISSION_LABELS.map((m) => {
+                  const isMonitoringOnlyLocked = m.key === 'monitoring' && newRole !== 'Monitoring';
+                  return (
+                    <label
+                      key={m.key}
+                      className={`flex items-center gap-2 select-none ${
+                        isMonitoringOnlyLocked ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={newRole === 'Superadmin' || isMonitoringOnlyLocked}
+                        checked={
+                          isMonitoringOnlyLocked
+                            ? false
+                            : newRole === 'Superadmin'
+                            ? m.key !== 'monitoring'
+                            : newPermissions.menus[m.key]
+                        }
+                        onChange={(e) =>
+                          setNewPermissions((prev) => ({
+                            ...prev,
+                            menus: { ...prev.menus, [m.key]: e.target.checked }
+                          }))
+                        }
+                        className="rounded border-slate-300 text-[#5b16f5] w-4 h-4 cursor-pointer"
+                      />
+                      <span className="text-slate-700 dark:text-slate-300 font-medium">{m.label}</span>
+                    </label>
+                  );
+                })}
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Catatan: Menu <strong>Monitoring Cabang Realtime</strong> hanya tersedia khusus untuk akun role <strong>Monitoring</strong>.
+              </p>
             </div>
 
             <div className="p-4 rounded-xl bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-2.5">
@@ -609,12 +726,15 @@ export default function AccountManagementPanel({
                   return (
                     <tr key={acc.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-950/40">
                       <td className="py-3.5 px-4 pl-6 font-bold text-slate-900 dark:text-slate-100">
-                        {acc.username}
-                        {isSelf && (
-                          <span className="ml-1.5 text-[10px] font-semibold text-[#5b16f5] dark:text-indigo-400">
-                            (Sedang Login)
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2.5">
+                          <AccountAvatar avatarGender={acc.avatarGender} username={acc.username} size="xs" />
+                          <span>{acc.username}</span>
+                          {isSelf && (
+                            <span className="text-[10px] font-semibold text-[#5b16f5] dark:text-indigo-400">
+                              (Sedang Login)
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3.5 px-3 font-semibold">
                         <span
@@ -756,6 +876,30 @@ export default function AccountManagementPanel({
                 </div>
               </div>
 
+              <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <AccountAvatar
+                  avatarGender={editAvatarGender}
+                  username={editingAccount.username}
+                  size="sm"
+                />
+                <div className="flex-1 min-w-[200px] space-y-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300">
+                    Avatar Gender Akun (Icon Sidebar)
+                  </label>
+                  <select
+                    value={editAvatarGender}
+                    onChange={(e) => setEditAvatarGender(normalizeAvatarGender(e.target.value))}
+                    className="w-full min-h-[38px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3 py-1.5 rounded-xl font-semibold text-slate-900 dark:text-slate-100 cursor-pointer"
+                  >
+                    {AVATAR_GENDER_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.group} — {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
               <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
@@ -771,23 +915,37 @@ export default function AccountManagementPanel({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
                   <p className="font-bold text-slate-800 dark:text-slate-200">Menu Samping</p>
-                  {MENU_PERMISSION_LABELS.map((m) => (
-                    <label key={m.key} className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        disabled={editRole === 'Superadmin'}
-                        checked={editRole === 'Superadmin' ? true : editPermissions.menus[m.key]}
-                        onChange={(e) =>
-                          setEditPermissions((prev) => ({
-                            ...prev,
-                            menus: { ...prev.menus, [m.key]: e.target.checked }
-                          }))
-                        }
-                        className="rounded border-slate-300 text-[#5b16f5] w-4 h-4"
-                      />
-                      <span className="text-slate-700 dark:text-slate-300">{m.label}</span>
-                    </label>
-                  ))}
+                  {MENU_PERMISSION_LABELS.map((m) => {
+                    const isMonitoringOnlyLocked = m.key === 'monitoring' && editRole !== 'Monitoring';
+                    return (
+                      <label
+                        key={m.key}
+                        className={`flex items-center gap-2 ${
+                          isMonitoringOnlyLocked ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={editRole === 'Superadmin' || isMonitoringOnlyLocked}
+                          checked={
+                            isMonitoringOnlyLocked
+                              ? false
+                              : editRole === 'Superadmin'
+                              ? m.key !== 'monitoring'
+                              : editPermissions.menus[m.key]
+                          }
+                          onChange={(e) =>
+                            setEditPermissions((prev) => ({
+                              ...prev,
+                              menus: { ...prev.menus, [m.key]: e.target.checked }
+                            }))
+                          }
+                          className="rounded border-slate-300 text-[#5b16f5] w-4 h-4"
+                        />
+                        <span className="text-slate-700 dark:text-slate-300">{m.label}</span>
+                      </label>
+                    );
+                  })}
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
@@ -870,6 +1028,85 @@ export default function AccountManagementPanel({
           </div>
         </div>
       )}
+
+      {/* Superadmin Rule: Visible Branches on Monitoring Cabang Dashboard */}
+      <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+        <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-[#1279ef]" />
+              <span>Peraturan Cabang yang Ditampilkan di Monitoring Cabang</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pilih cabang mana saja yang saldo dan mutasinya tampil di dashboard role Monitoring. Jika tidak ada yang dicentang, semua cabang akan ditampilkan.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isSavingMonSettings || isLoadingMonSettings}
+              onClick={() => void handleSaveMonitoringBranchRule([])}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              Tampilkan Semua
+            </button>
+            <button
+              type="button"
+              disabled={isSavingMonSettings || isLoadingMonSettings}
+              onClick={() => void handleSaveMonitoringBranchRule()}
+              className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#1279ef] hover:bg-[#085cd1] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              {isSavingMonSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+              <span>Simpan Peraturan Cabang</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="p-5">
+          {isLoadingMonSettings ? (
+            <div className="text-xs text-slate-500 flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-[#1279ef]" />
+              <span>Memuat daftar cabang...</span>
+            </div>
+          ) : monAllBranches.length === 0 ? (
+            <p className="text-xs text-slate-500">Belum ada data cabang terdaftar.</p>
+          ) : (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {monAllBranches.map((branchName) => {
+                  const checked = monVisibleBranches.includes(branchName);
+                  return (
+                    <label
+                      key={branchName}
+                      className={`p-3 rounded-xl border flex items-center gap-2.5 cursor-pointer transition-colors text-xs ${
+                        checked
+                          ? 'bg-blue-50/80 dark:bg-blue-950/30 border-[#1279ef]/50 text-slate-900 dark:text-slate-100'
+                          : 'bg-slate-50/70 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleToggleMonBranch(branchName)}
+                        className="w-4 h-4 rounded border-slate-300 text-[#1279ef] cursor-pointer"
+                      />
+                      <span className="font-semibold truncate">Cabang {branchName}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Status saat ini:{' '}
+                <strong className="text-slate-800 dark:text-slate-200">
+                  {monVisibleBranches.length === 0
+                    ? `Menampilkan Semua Cabang (${monAllBranches.length} cabang)`
+                    : `Hanya menampilkan ${monVisibleBranches.length} cabang (${monVisibleBranches.join(', ')})`}
+                </strong>
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

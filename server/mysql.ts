@@ -53,6 +53,7 @@ export interface DbUserRow extends RowDataPacket {
   role: string;
   cabang: string;
   default_wa_receiver: string | null;
+  avatar_gender: string | null;
   wa_config_json: unknown;
   permissions_json: unknown;
   is_active: number | boolean | null;
@@ -233,6 +234,11 @@ export async function ensureMysqlSchema(): Promise<void> {
       if (!(await columnExists(conn, 'user_accounts', 'last_login_at'))) {
         await conn.query(
           `ALTER TABLE \`user_accounts\` ADD COLUMN \`last_login_at\` DATETIME NULL AFTER \`is_active\``
+        );
+      }
+      if (!(await columnExists(conn, 'user_accounts', 'avatar_gender'))) {
+        await conn.query(
+          `ALTER TABLE \`user_accounts\` ADD COLUMN \`avatar_gender\` VARCHAR(40) NULL AFTER \`default_wa_receiver\``
         );
       }
 
@@ -525,6 +531,152 @@ export async function ensureMysqlSchema(): Promise<void> {
           KEY \`idx_activity_logs_created\` (\`created_at\`),
           KEY \`idx_activity_logs_cabang\` (\`cabang\`),
           KEY \`idx_activity_logs_module\` (\`target_module\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS \`mikrotik_routers\` (
+          \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+          \`nama_router\` VARCHAR(120) NOT NULL,
+          \`cabang\` VARCHAR(100) NOT NULL DEFAULT 'Pusat',
+          \`monitoring_mode\` VARCHAR(20) NOT NULL DEFAULT 'pppoe',
+          \`static_ips_json\` JSON NULL,
+          \`visible_cabangs_json\` JSON NULL,
+          \`host\` VARCHAR(190) NOT NULL,
+          \`port\` INT UNSIGNED NOT NULL DEFAULT 8728,
+          \`use_tls\` TINYINT(1) NOT NULL DEFAULT 0,
+          \`username\` VARCHAR(120) NOT NULL,
+          \`password_enc\` TEXT NOT NULL,
+          \`is_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`last_status\` VARCHAR(40) NOT NULL DEFAULT 'Belum Diuji',
+          \`last_error\` TEXT NULL,
+          \`router_identity\` VARCHAR(160) NULL,
+          \`router_version\` VARCHAR(120) NULL,
+          \`last_polled_at\` DATETIME NULL,
+          \`active_count\` INT UNSIGNED NOT NULL DEFAULT 0,
+          \`created_by\` VARCHAR(100) NULL,
+          \`created_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (\`id\`),
+          KEY \`idx_mikrotik_routers_cabang\` (\`cabang\`),
+          KEY \`idx_mikrotik_routers_enabled\` (\`is_enabled\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      if (!(await columnExists(conn, 'mikrotik_routers', 'visible_cabangs_json'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_routers\` ADD COLUMN \`visible_cabangs_json\` JSON NULL AFTER \`cabang\``
+        );
+      }
+      if (!(await columnExists(conn, 'mikrotik_routers', 'monitoring_mode'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_routers\` ADD COLUMN \`monitoring_mode\` VARCHAR(20) NOT NULL DEFAULT 'pppoe' AFTER \`cabang\``
+        );
+      }
+      if (!(await columnExists(conn, 'mikrotik_routers', 'static_ips_json'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_routers\` ADD COLUMN \`static_ips_json\` JSON NULL AFTER \`monitoring_mode\``
+        );
+      }
+
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS \`mikrotik_session_events\` (
+          \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+          \`router_id\` BIGINT UNSIGNED NOT NULL,
+          \`router_name\` VARCHAR(120) NOT NULL,
+          \`cabang\` VARCHAR(100) NOT NULL DEFAULT 'Pusat',
+          \`pppoe_user\` VARCHAR(160) NOT NULL,
+          \`event_type\` ENUM('Connect', 'Disconnect') NOT NULL,
+          \`ip_address\` VARCHAR(64) NULL,
+          \`caller_id\` VARCHAR(80) NULL,
+          \`uptime\` VARCHAR(80) NULL,
+          \`rx_bytes\` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          \`tx_bytes\` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          \`message\` VARCHAR(255) NULL,
+          \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (\`id\`),
+          KEY \`idx_mikrotik_events_created\` (\`created_at\`),
+          KEY \`idx_mikrotik_events_router\` (\`router_id\`, \`id\`),
+          KEY \`idx_mikrotik_events_cabang\` (\`cabang\`, \`id\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS \`mikrotik_pppoe_contacts\` (
+          \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+          \`router_id\` BIGINT UNSIGNED NOT NULL,
+          \`router_name\` VARCHAR(120) NOT NULL,
+          \`cabang\` VARCHAR(100) NOT NULL DEFAULT 'Pusat',
+          \`pppoe_user\` VARCHAR(160) NOT NULL,
+          \`customer_name\` VARCHAR(160) NULL,
+          \`whatsapp_number\` VARCHAR(64) NULL,
+          \`last_ip\` VARCHAR(64) NULL,
+          \`last_caller_id\` VARCHAR(80) NULL,
+          \`last_uptime\` VARCHAR(80) NULL,
+          \`last_rx_bytes\` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          \`last_tx_bytes\` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          \`is_online\` TINYINT(1) NOT NULL DEFAULT 0,
+          \`notify_wa_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`last_seen_at\` DATETIME NULL,
+          \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (\`id\`),
+          UNIQUE KEY \`uq_mk_contact_router_user\` (\`router_id\`, \`pppoe_user\`),
+          KEY \`idx_mk_contact_cabang\` (\`cabang\`),
+          KEY \`idx_mk_contact_online\` (\`is_online\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS \`mikrotik_notification_settings\` (
+          \`id\` TINYINT UNSIGNED NOT NULL,
+          \`wa_enabled\` TINYINT(1) NOT NULL DEFAULT 0,
+          \`notify_on_connect\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`notify_on_disconnect\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`notify_router_disconnect\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`notify_router_reconnect\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`notify_customer_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`notify_noc_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+          \`noc_whatsapp_numbers\` TEXT NULL,
+          \`noc_branch_numbers_json\` JSON NULL,
+          \`kirimi_channel\` VARCHAR(30) NOT NULL DEFAULT 'qr_standard',
+          \`kirimi_device_id\` VARCHAR(120) NULL,
+          \`connect_template\` TEXT NOT NULL,
+          \`disconnect_template\` TEXT NOT NULL,
+          \`router_disconnect_template\` TEXT NULL,
+          \`updated_by\` VARCHAR(100) NULL,
+          \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (\`id\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      if (!(await columnExists(conn, 'mikrotik_notification_settings', 'notify_router_disconnect'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_notification_settings\` ADD COLUMN \`notify_router_disconnect\` TINYINT(1) NOT NULL DEFAULT 1 AFTER \`notify_on_disconnect\``
+        );
+      }
+      if (!(await columnExists(conn, 'mikrotik_notification_settings', 'notify_router_reconnect'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_notification_settings\` ADD COLUMN \`notify_router_reconnect\` TINYINT(1) NOT NULL DEFAULT 1 AFTER \`notify_router_disconnect\``
+        );
+      }
+      if (!(await columnExists(conn, 'mikrotik_notification_settings', 'noc_branch_numbers_json'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_notification_settings\` ADD COLUMN \`noc_branch_numbers_json\` JSON NULL AFTER \`noc_whatsapp_numbers\``
+        );
+      }
+      if (!(await columnExists(conn, 'mikrotik_notification_settings', 'router_disconnect_template'))) {
+        await conn.query(
+          `ALTER TABLE \`mikrotik_notification_settings\` ADD COLUMN \`router_disconnect_template\` TEXT NULL AFTER \`disconnect_template\``
+        );
+      }
+
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS \`app_kv_settings\` (
+          \`setting_key\` VARCHAR(100) NOT NULL,
+          \`setting_value_json\` JSON NULL,
+          \`updated_by\` VARCHAR(100) NULL,
+          \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (\`setting_key\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       `);
 

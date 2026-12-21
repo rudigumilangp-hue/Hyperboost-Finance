@@ -17,7 +17,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         dataKaryawan: true,
         assetBarang: true,
         waSetting: true,
-        monitoring: true
+        monitoring: false,
+        mikrotikSession: true
       },
       actions: {
         createTransaction: true,
@@ -26,7 +27,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         manageDebts: true,
         manageAssets: true,
         disposeAssets: true,
-        exportMysql: true
+        exportMysql: true,
+        manageMikrotik: true
       }
     };
   }
@@ -40,7 +42,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         dataKaryawan: false,
         assetBarang: false,
         waSetting: false,
-        monitoring: true
+        monitoring: true,
+        mikrotikSession: false
       },
       actions: {
         createTransaction: false,
@@ -49,7 +52,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         manageDebts: false,
         manageAssets: false,
         disposeAssets: false,
-        exportMysql: false
+        exportMysql: false,
+        manageMikrotik: false
       }
     };
   }
@@ -63,7 +67,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         dataKaryawan: true,
         assetBarang: true,
         waSetting: true,
-        monitoring: false
+        monitoring: false,
+        mikrotikSession: false
       },
       actions: {
         createTransaction: true,
@@ -72,7 +77,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
         manageDebts: true,
         manageAssets: true,
         disposeAssets: true,
-        exportMysql: true
+        exportMysql: true,
+        manageMikrotik: false
       }
     };
   }
@@ -85,7 +91,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
       dataKaryawan: true,
       assetBarang: true,
       waSetting: false,
-      monitoring: false
+      monitoring: false,
+      mikrotikSession: false
     },
     actions: {
       createTransaction: false,
@@ -94,7 +101,8 @@ export function getDefaultPermissionsForRole(roleRaw: string): AccountPermission
       manageDebts: false,
       manageAssets: false,
       disposeAssets: false,
-      exportMysql: false
+      exportMysql: false,
+      manageMikrotik: false
     }
   };
 }
@@ -125,7 +133,16 @@ export function resolveAccountPermissions(
       dataKaryawan: typeof rawMenus.dataKaryawan === 'boolean' ? rawMenus.dataKaryawan : base.menus.dataKaryawan,
       assetBarang: typeof rawMenus.assetBarang === 'boolean' ? rawMenus.assetBarang : base.menus.assetBarang,
       waSetting: typeof rawMenus.waSetting === 'boolean' ? rawMenus.waSetting : base.menus.waSetting,
-      monitoring: typeof rawMenus.monitoring === 'boolean' ? rawMenus.monitoring : base.menus.monitoring
+      monitoring:
+        roleLower === 'monitoring'
+          ? typeof rawMenus.monitoring === 'boolean'
+            ? rawMenus.monitoring
+            : base.menus.monitoring
+          : false,
+      mikrotikSession:
+        typeof rawMenus.mikrotikSession === 'boolean'
+          ? rawMenus.mikrotikSession
+          : base.menus.mikrotikSession
     },
     actions: {
       createTransaction:
@@ -147,7 +164,9 @@ export function resolveAccountPermissions(
       disposeAssets:
         typeof rawActions.disposeAssets === 'boolean' ? rawActions.disposeAssets : base.actions.disposeAssets,
       exportMysql:
-        typeof rawActions.exportMysql === 'boolean' ? rawActions.exportMysql : base.actions.exportMysql
+        typeof rawActions.exportMysql === 'boolean' ? rawActions.exportMysql : base.actions.exportMysql,
+      manageMikrotik:
+        typeof rawActions.manageMikrotik === 'boolean' ? rawActions.manageMikrotik : base.actions.manageMikrotik
     }
   };
 }
@@ -165,6 +184,11 @@ export function canAccessMenu(
   menuKey: keyof AccountMenuPermissions
 ): boolean {
   if (!user) return false;
+  if (menuKey === 'monitoring') {
+    if (!isMonitoringUser(user)) return false;
+    const resolved = resolveAccountPermissions(user.role, user.permissions);
+    return resolved.menus.monitoring;
+  }
   if (isSuperadminUser(user)) return true;
   const resolved = resolveAccountPermissions(user.role, user.permissions);
   return resolved.menus[menuKey];

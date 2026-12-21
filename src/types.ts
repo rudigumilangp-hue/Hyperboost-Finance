@@ -6,6 +6,7 @@ export interface AccountMenuPermissions {
   assetBarang: boolean;
   waSetting: boolean;
   monitoring: boolean;
+  mikrotikSession: boolean;
 }
 
 export interface AccountActionPermissions {
@@ -16,6 +17,7 @@ export interface AccountActionPermissions {
   manageAssets: boolean;
   disposeAssets: boolean;
   exportMysql: boolean;
+  manageMikrotik: boolean;
 }
 
 export interface AccountPermissions {
@@ -23,12 +25,15 @@ export interface AccountPermissions {
   actions: AccountActionPermissions;
 }
 
+export type AvatarGender = 'default' | 'male' | 'male_casual' | 'female' | 'female_hijab';
+
 export interface UserAccount {
   id?: number;
   username: string;
   role: string;
   cabang: string;
   defaultWaReceiver?: string;
+  avatarGender?: AvatarGender;
   permissions?: AccountPermissions;
   isActive?: boolean;
 }
@@ -40,6 +45,7 @@ export interface ManagedUserAccount {
   role: 'Superadmin' | 'Admin' | 'User' | 'Monitoring' | string;
   cabang: string;
   defaultWaReceiver?: string;
+  avatarGender?: AvatarGender;
   permissions: AccountPermissions;
   isActive: boolean;
   lastLoginAt?: string | null;
@@ -349,11 +355,207 @@ export interface MonitoringRealtimeResponse {
   todayDateWib: string;
   maxTransactionId: number;
   maxActivityId: number;
+  renewedToken?: string;
+  allBranches?: string[];
+  visibleBranches?: string[];
+  canManageMonitoringSettings?: boolean;
   totals: MonitoringGlobalTotals;
   branches: MonitoringBranchSummary[];
   mutations: MonitoringRealtimeMutation[];
   newMutations: MonitoringRealtimeMutation[];
   activities: MonitoringActivityEvent[];
   newActivities: MonitoringActivityEvent[];
+}
+
+export type MikrotikMonitoringMode = 'pppoe' | 'ip_static';
+
+export interface MikrotikStaticIpTarget {
+  ip: string;
+  label: string;
+}
+
+export interface MikrotikRouterPublic {
+  id: number;
+  namaRouter: string;
+  cabang: string;
+  monitoringMode: MikrotikMonitoringMode;
+  staticIps: MikrotikStaticIpTarget[];
+  visibleCabangs: string[];
+  host: string;
+  port: number;
+  useTls: boolean;
+  username: string;
+  hasPassword: boolean;
+  isEnabled: boolean;
+  lastStatus: 'Online' | 'Error' | 'Belum Diuji' | 'Nonaktif' | string;
+  lastError: string;
+  routerIdentity: string;
+  routerVersion: string;
+  lastPolledAt: string | null;
+  activeCount: number;
+  rxBps: number;
+  txBps: number;
+  rxBytes: number;
+  txBytes: number;
+  isConnected?: boolean;
+  connectedSinceMs?: number | null;
+  monitorUptimeSeconds?: number;
+  monitorUptime?: string;
+  createdBy: string;
+  updatedAt: string | null;
+}
+
+export interface MikrotikActiveSession {
+  key: string;
+  routerId: number;
+  routerName: string;
+  cabang: string;
+  monitoringMode?: MikrotikMonitoringMode;
+  customerLabel?: string;
+  sessionId: string;
+  pppoeUser: string;
+  service: string;
+  callerId: string;
+  address: string;
+  uptime: string;
+  uptimeSeconds: number;
+  interfaceName: string;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+  rxBps: number;
+  txBps: number;
+  totalBps: number;
+  encoding?: string;
+}
+
+export interface MikrotikSessionEventItem {
+  id: number;
+  routerId: number;
+  routerName: string;
+  cabang: string;
+  pppoeUser: string;
+  eventType: 'Connect' | 'Disconnect';
+  ipAddress: string;
+  callerId: string;
+  uptime: string;
+  rxBytes: number;
+  txBytes: number;
+  message: string;
+  createdAt: string;
+}
+
+export interface MikrotikTrafficSample {
+  timestampMs: number;
+  timeLabel: string;
+  dateTimeLabel: string;
+  totalRxBps: number;
+  totalTxBps: number;
+  activeUsers: number;
+}
+
+export interface MikrotikBranchTrafficSeries {
+  cabang: string;
+  routerIds: number[];
+  routers: Array<{
+    routerId: number;
+    namaRouter: string;
+    monitoringMode?: MikrotikMonitoringMode;
+    lastStatus: string;
+    isEnabled?: boolean;
+    isConnected?: boolean;
+    monitorUptimeSeconds?: number;
+    monitorUptime?: string;
+    activeUsers: number;
+    rxBps: number;
+    txBps: number;
+    rxBytes: number;
+    txBytes: number;
+    totalBytes: number;
+  }>;
+  totalActiveUsers: number;
+  currentRxBps: number;
+  currentTxBps: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
+  samples: MikrotikTrafficSample[];
+}
+
+export interface MikrotikPppoeContact {
+  id: number;
+  routerId: number;
+  routerName: string;
+  cabang: string;
+  pppoeUser: string;
+  customerName: string;
+  whatsappNumber: string;
+  lastIp: string;
+  lastCallerId: string;
+  lastUptime: string;
+  lastRxBytes: number;
+  lastTxBytes: number;
+  isOnline: boolean;
+  notifyWaEnabled: boolean;
+  lastSeenAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface MikrotikWaNotificationSettings {
+  waEnabled: boolean;
+  notifyOnConnect: boolean;
+  notifyOnDisconnect: boolean;
+  notifyRouterDisconnect: boolean;
+  notifyRouterReconnect: boolean;
+  notifyCustomerEnabled: boolean;
+  notifyNocEnabled: boolean;
+  nocWhatsappNumbers: string;
+  nocBranchNumbers: Record<string, string>;
+  kirimiChannel: 'qr_standard' | 'qr_fast';
+  kirimiDeviceId: string;
+  connectTemplate: string;
+  disconnectTemplate: string;
+  routerDisconnectTemplate: string;
+  updatedBy?: string;
+  updatedAt?: string | null;
+}
+
+export interface MikrotikWaDeliveryLogItem {
+  id: string;
+  timestamp: string;
+  eventType: 'Connect' | 'Disconnect' | 'Router Disconnect' | 'Router Reconnect' | 'Test';
+  pppoeUser: string;
+  routerName: string;
+  cabang: string;
+  targetRole: 'Pelanggan' | 'Admin NOC';
+  receiver: string;
+  success: boolean;
+  message: string;
+}
+
+export interface MikrotikRealtimeTotals {
+  totalRouters: number;
+  onlineRouters: number;
+  totalActivePppoe: number;
+  totalRxBps: number;
+  totalTxBps: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
+  connectToday: number;
+  disconnectToday: number;
+}
+
+export interface MikrotikRealtimeResponse {
+  success: boolean;
+  serverTimeMs: number;
+  canManage: boolean;
+  availableBranches: string[];
+  routers: MikrotikRouterPublic[];
+  sessions: MikrotikActiveSession[];
+  events: MikrotikSessionEventItem[];
+  newEvents: MikrotikSessionEventItem[];
+  maxEventId: number;
+  trafficHistory: MikrotikTrafficSample[];
+  branchTraffic: MikrotikBranchTrafficSeries[];
+  totals: MikrotikRealtimeTotals;
 }
 

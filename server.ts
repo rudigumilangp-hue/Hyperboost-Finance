@@ -2,10 +2,15 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import crypto from 'crypto';
+import fs from 'fs';
+import { execFile, spawn } from 'child_process';
+import { promisify } from 'util';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { RowDataPacket, ResultSetHeader } from 'mysql2/promise';
+
+const execFileAsync = promisify(execFile);
 import {
   DbUserRow,
   ensureMysqlSchema,
@@ -21,11 +26,36 @@ import {
   verifyPasswordScrypt
 } from './server/mysql';
 import {
+  closePersistentMikrotikClient,
+  decryptMikrotikPassword,
+  encryptMikrotikPassword,
+  fetchMikrotikPppoeSnapshot,
+  formatSecondsToMikrotikUptime,
+  getPersistentMikrotikStatus,
+  MikrotikMonitoringMode,
+  MikrotikRawPppoeSession,
+  MikrotikStaticIpTarget,
+  normalizeMikrotikHost,
+  normalizeMikrotikPort,
+  parseStaticIpTargets,
+  testMikrotikConnection
+} from './server/mikrotik';
+import {
   isMonitoringUser,
   isSuperadminUser,
   resolveAccountPermissions
 } from './src/utils/permissions';
-import type { AccountActionPermissions, AccountPermissions } from './src/types';
+import type {
+  AccountActionPermissions,
+  AccountPermissions,
+  AvatarGender,
+  MikrotikActiveSession,
+  MikrotikBranchTrafficSeries,
+  MikrotikPppoeContact,
+  MikrotikTrafficSample,
+  MikrotikWaDeliveryLogItem,
+  MikrotikWaNotificationSettings
+} from './src/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,7 +64,28 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 const SESSION_SECRET = (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
-const SESSION_TTL_SEC = 60 * 60 * 12; // 12 hours
+const SESSION_TTL_SEC = 60 * 60 * 12; // 12 hours for regular accounts
+const MONITORING_SESSION_TTL_SEC = 60 * 60 * 24 * 30; // 30 days sliding TTL for Monitoring standby accounts
+const revokedTokenHashes = new Map<string, number>();
+
+function hashTokenKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function pruneRevokedTokens() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const [k, exp] of revokedTokenHashes.entries()) {
+    if (exp <= nowSec) revokedTokenHashes.delete(k);
+  }
+}
+
+function normalizeAvatarGender(raw: unknown): AvatarGender {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'male' || val === 'male_casual' || val === 'female' || val === 'female_hijab' || val === 'default') {
+    return val;
+  }
+  return 'default';
+}
 
 const KIRIMI_BASE_URL = 'https://api.kirimi.id';
 const KIRIMI_TIMEOUT_MS = 120_000; // Per Kirimi docs: minimum 120s HTTP timeout for send-message
@@ -490,6 +541,7 @@ function signAuthToken(user: {
   role: string;
   cabang: string;
 }): string {
+  const ttlSec = isMonitoringUser({ role: user.role }) ? MONITORING_SESSION_TTL_SEC : SESSION_TTL_SEC;
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payloadObj: AuthSessionPayload = {
     userId: user.id,
@@ -497,7 +549,7 @@ function signAuthToken(user: {
     username: user.username,
     role: user.role,
     cabang: user.cabang,
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC
+    exp: Math.floor(Date.now() / 1000) + ttlSec
   };
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const sig = base64UrlEncode(
@@ -506,8 +558,22 @@ function signAuthToken(user: {
   return `${header}.${payload}.${sig}`;
 }
 
+function maybeRenewMonitoringToken(
+  auth: AuthSessionPayload,
+  liveUser: { id: number; accountKey: string; username: string; role: string; cabang: string }
+): string | undefined {
+  if (!isMonitoringUser({ role: liveUser.role })) return undefined;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const remainingSec = (auth.exp || 0) - nowSec;
+  if (remainingSec < 60 * 60 * 24 * 20) {
+    return signAuthToken(liveUser);
+  }
+  return undefined;
+}
+
 function verifyAuthToken(token: string): AuthSessionPayload | null {
-  const parts = String(token || '').trim().split('.');
+  const cleanToken = String(token || '').trim();
+  const parts = cleanToken.split('.');
   if (parts.length !== 3) return null;
   const [header, payload, sig] = parts;
   if (!header || !payload || !sig) return null;
@@ -517,6 +583,9 @@ function verifyAuthToken(token: string): AuthSessionPayload | null {
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  if (revokedTokenHashes.has(hashTokenKey(cleanToken))) {
     return null;
   }
   try {
@@ -1077,7 +1146,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Deploy-Secret, X-Requested-With');
       res.setHeader('Access-Control-Max-Age', '86400');
     }
     if (req.method === 'OPTIONS') {
@@ -1254,7 +1323,15 @@ async function startServer() {
         success: true,
         serverTimeMs: Date.now(),
         token,
-        user: { id: createdUserId, username, role: 'Superadmin', cabang, permissions, isActive: true },
+        user: {
+          id: createdUserId,
+          username,
+          role: 'Superadmin',
+          cabang,
+          avatarGender: 'default',
+          permissions,
+          isActive: true
+        },
         waSettings: null,
         waLogs: deliveryLogsStore.get(accountKey) || [],
         appSettings,
@@ -1298,7 +1375,7 @@ async function startServer() {
       const db = getMysqlPool();
       const [rows] = await db.execute<DbUserRow[]>(
         `SELECT id, account_key, username, password_legacy, password_hash, role, cabang,
-                default_wa_receiver, wa_config_json, permissions_json, is_active, last_login_at
+                default_wa_receiver, avatar_gender, wa_config_json, permissions_json, is_active, last_login_at
          FROM \`user_accounts\`
          WHERE LOWER(\`username\`) = LOWER(?)`,
         [username]
@@ -1401,6 +1478,7 @@ async function startServer() {
           role: userRole,
           cabang: userCabang,
           defaultWaReceiver: matchedRow.default_wa_receiver ? String(matchedRow.default_wa_receiver) : undefined,
+          avatarGender: normalizeAvatarGender(matchedRow.avatar_gender),
           permissions,
           isActive: true
         },
@@ -1425,7 +1503,7 @@ async function startServer() {
       await ensureMysqlSchema();
       const db = getMysqlPool();
       const [rows] = await db.execute<DbUserRow[]>(
-        `SELECT id, account_key, username, role, cabang, default_wa_receiver, wa_config_json, permissions_json, is_active
+        `SELECT id, account_key, username, role, cabang, default_wa_receiver, avatar_gender, wa_config_json, permissions_json, is_active
          FROM \`user_accounts\`
          WHERE \`id\` = ? LIMIT 1`,
         [auth.userId]
@@ -1463,18 +1541,28 @@ async function startServer() {
         accountSettingsStore.set(accountKey, waSettings);
       }
 
+      const renewedToken = maybeRenewMonitoringToken(auth, {
+        id: Number(userRow.id),
+        accountKey,
+        username: String(userRow.username),
+        role,
+        cabang
+      });
+
       const snapshot = await fetchBranchFinanceSnapshot(cabang);
       const appSettings = await fetchAppSettingsPublicSummary();
 
       return res.json({
         success: true,
         serverTimeMs: Date.now(),
+        ...(renewedToken ? { renewedToken } : {}),
         user: {
           id: Number(userRow.id),
           username: String(userRow.username),
           role,
           cabang,
           defaultWaReceiver: userRow.default_wa_receiver ? String(userRow.default_wa_receiver) : undefined,
+          avatarGender: normalizeAvatarGender(userRow.avatar_gender),
           permissions,
           isActive: true
         },
@@ -1576,7 +1664,55 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  // 0c-4. Update own account gender avatar
+  app.patch('/api/auth/avatar', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const rawGender = String(req.body?.avatarGender || '').trim().toLowerCase();
+    const validGenders: AvatarGender[] = ['default', 'male', 'male_casual', 'female', 'female_hijab'];
+    if (!validGenders.includes(rawGender as AvatarGender)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pilihan avatar gender tidak valid.'
+      });
+    }
+    const avatarGender = rawGender as AvatarGender;
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      await db.execute(
+        `UPDATE \`user_accounts\` SET \`avatar_gender\` = ? WHERE \`id\` = ? LIMIT 1`,
+        [avatarGender, auth.userId]
+      );
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Update Avatar Profil',
+        targetModule: 'Profil Akun',
+        description: `Mengatur avatar akun menjadi "${avatarGender}"`,
+        req
+      });
+      return res.json({ success: true, avatarGender });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menyimpan avatar profil ke MySQL.'
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '');
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match) {
+      const cleanToken = match[1].trim();
+      const session = verifyAuthToken(cleanToken);
+      if (session) {
+        pruneRevokedTokens();
+        revokedTokenHashes.set(hashTokenKey(cleanToken), session.exp || Math.floor(Date.now() / 1000) + 3600);
+      }
+    }
     return res.json({ success: true });
   });
 
@@ -1898,6 +2034,9 @@ async function startServer() {
     const noWa = String(body.noWa || body.no_wa || '').trim();
     const status = String(body.status || 'Karyawan Tetap').trim() || 'Karyawan Tetap';
 
+    const rawId = Number(body.id);
+    const originalNama = String(body.originalNama || '').trim();
+
     if (!nama || !jabatan || !noWa) {
       return res.status(400).json({
         success: false,
@@ -1911,15 +2050,33 @@ async function startServer() {
       const db = getMysqlPool();
       const nowSql = formatSqlNowWib();
 
-      const [existing] = await db.execute<RowDataPacket[]>(
-        `SELECT id FROM \`employees\` WHERE \`cabang\` = ? AND LOWER(\`nama\`) = LOWER(?) LIMIT 1`,
-        [auth.cabang, nama]
-      );
+      let existing: RowDataPacket[] = [];
+      if (Number.isFinite(rawId) && rawId > 0) {
+        const [byId] = await db.execute<RowDataPacket[]>(
+          `SELECT id FROM \`employees\` WHERE \`id\` = ? AND \`cabang\` = ? LIMIT 1`,
+          [rawId, auth.cabang]
+        );
+        existing = byId;
+      }
+      if (!existing[0] && originalNama) {
+        const [byOrig] = await db.execute<RowDataPacket[]>(
+          `SELECT id FROM \`employees\` WHERE \`cabang\` = ? AND LOWER(\`nama\`) = LOWER(?) LIMIT 1`,
+          [auth.cabang, originalNama]
+        );
+        existing = byOrig;
+      }
+      if (!existing[0]) {
+        const [byName] = await db.execute<RowDataPacket[]>(
+          `SELECT id FROM \`employees\` WHERE \`cabang\` = ? AND LOWER(\`nama\`) = LOWER(?) LIMIT 1`,
+          [auth.cabang, nama]
+        );
+        existing = byName;
+      }
 
       if (existing[0]) {
         await db.execute(
-          `UPDATE \`employees\` SET \`jabatan\` = ?, \`no_wa\` = ?, \`status\` = ?, \`exported_at\` = ? WHERE \`id\` = ?`,
-          [jabatan, noWa, status, nowSql, existing[0].id]
+          `UPDATE \`employees\` SET \`nama\` = ?, \`jabatan\` = ?, \`no_wa\` = ?, \`status\` = ?, \`exported_at\` = ? WHERE \`id\` = ?`,
+          [nama, jabatan, noWa, status, nowSql, existing[0].id]
         );
       } else {
         await db.execute(
@@ -1942,7 +2099,16 @@ async function startServer() {
       return res.json({
         success: true,
         status: 'success',
-        employee: { nama, jabatan, noWa, status, gapok: 0, komisi: 0, cabang: auth.cabang }
+        employee: {
+          id: existing[0] ? Number(existing[0].id) : undefined,
+          nama,
+          jabatan,
+          noWa,
+          status,
+          gapok: 0,
+          komisi: 0,
+          cabang: auth.cabang
+        }
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -4393,7 +4559,7 @@ async function startServer() {
       await ensureMysqlSchema();
       const db = getMysqlPool();
       const [rows] = await db.execute<DbUserRow[]>(
-        `SELECT id, account_key, username, role, cabang, default_wa_receiver, permissions_json, is_active, last_login_at, created_at
+        `SELECT id, account_key, username, role, cabang, default_wa_receiver, avatar_gender, permissions_json, is_active, last_login_at, created_at
          FROM \`user_accounts\`
          ORDER BY \`cabang\` ASC, \`role\` ASC, \`username\` ASC`
       );
@@ -4410,6 +4576,7 @@ async function startServer() {
           role,
           cabang: String(r.cabang || 'Default'),
           defaultWaReceiver: r.default_wa_receiver ? String(r.default_wa_receiver) : '',
+          avatarGender: normalizeAvatarGender(r.avatar_gender),
           permissions,
           isActive: r.is_active === null || r.is_active === undefined ? true : Boolean(Number(r.is_active)),
           lastLoginAt: r.last_login_at ? String(r.last_login_at) : null,
@@ -4438,6 +4605,7 @@ async function startServer() {
         : null;
     const cabang = String(body.cabang || '').trim();
     const defaultWaReceiver = String(body.defaultWaReceiver || '').trim();
+    const avatarGender = normalizeAvatarGender(body.avatarGender);
     const isActive = body.isActive !== false;
 
     if (username.length < 3 || username.length > 80) {
@@ -4481,8 +4649,8 @@ async function startServer() {
       const nowSql = formatSqlNowWib();
       const [insertRes] = await db.execute<ResultSetHeader>(
         `INSERT INTO \`user_accounts\`
-         (\`account_key\`, \`username\`, \`password_legacy\`, \`password_hash\`, \`role\`, \`cabang\`, \`default_wa_receiver\`, \`permissions_json\`, \`is_active\`, \`exported_at\`)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+         (\`account_key\`, \`username\`, \`password_legacy\`, \`password_hash\`, \`role\`, \`cabang\`, \`default_wa_receiver\`, \`avatar_gender\`, \`permissions_json\`, \`is_active\`, \`exported_at\`)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           accountKey,
           username,
@@ -4490,6 +4658,7 @@ async function startServer() {
           role,
           cabang,
           defaultWaReceiver || null,
+          avatarGender,
           JSON.stringify(permissions),
           isActive ? 1 : 0,
           nowSql
@@ -4515,6 +4684,7 @@ async function startServer() {
           role,
           cabang,
           defaultWaReceiver,
+          avatarGender,
           permissions,
           isActive
         }
@@ -4542,6 +4712,7 @@ async function startServer() {
         : null;
     const cabang = String(body.cabang || '').trim();
     const defaultWaReceiver = String(body.defaultWaReceiver || '').trim();
+    const avatarGenderProvided = typeof body.avatarGender === 'string';
     const newPassword = String(body.newPassword || '');
     const isActive = typeof body.isActive === 'boolean' ? body.isActive : undefined;
 
@@ -4566,6 +4737,9 @@ async function startServer() {
 
       const nextRole = role || String(existing.role || 'User');
       const nextCabang = cabang || String(existing.cabang || 'Default');
+      const nextAvatarGender = avatarGenderProvided
+        ? normalizeAvatarGender(body.avatarGender)
+        : normalizeAvatarGender(existing.avatar_gender);
       const nextActive =
         typeof isActive === 'boolean'
           ? isActive
@@ -4587,12 +4761,13 @@ async function startServer() {
         const nextHash = hashPasswordScrypt(newPassword);
         await db.execute(
           `UPDATE \`user_accounts\`
-           SET \`role\` = ?, \`cabang\` = ?, \`default_wa_receiver\` = ?, \`permissions_json\` = ?, \`is_active\` = ?, \`password_hash\` = ?, \`password_legacy\` = NULL
+           SET \`role\` = ?, \`cabang\` = ?, \`default_wa_receiver\` = ?, \`avatar_gender\` = ?, \`permissions_json\` = ?, \`is_active\` = ?, \`password_hash\` = ?, \`password_legacy\` = NULL
            WHERE \`id\` = ?`,
           [
             nextRole,
             nextCabang,
             defaultWaReceiver || null,
+            nextAvatarGender,
             JSON.stringify(nextPermissions),
             nextActive ? 1 : 0,
             nextHash,
@@ -4602,12 +4777,13 @@ async function startServer() {
       } else {
         await db.execute(
           `UPDATE \`user_accounts\`
-           SET \`role\` = ?, \`cabang\` = ?, \`default_wa_receiver\` = ?, \`permissions_json\` = ?, \`is_active\` = ?
+           SET \`role\` = ?, \`cabang\` = ?, \`default_wa_receiver\` = ?, \`avatar_gender\` = ?, \`permissions_json\` = ?, \`is_active\` = ?
            WHERE \`id\` = ?`,
           [
             nextRole,
             nextCabang,
             defaultWaReceiver || null,
+            nextAvatarGender,
             JSON.stringify(nextPermissions),
             nextActive ? 1 : 0,
             targetId
@@ -4634,6 +4810,7 @@ async function startServer() {
           role: nextRole,
           cabang: nextCabang,
           defaultWaReceiver,
+          avatarGender: nextAvatarGender,
           permissions: nextPermissions,
           isActive: nextActive
         }
@@ -4951,21 +5128,150 @@ async function startServer() {
   });
 
   // ============================================================================
-  // 10. MONITORING REALTIME SEMUA CABANG (SUPERADMIN & MONITORING ROLE)
+  // 10. MONITORING REALTIME SEMUA CABANG (KHUSUS ROLE MONITORING YANG DIATUR SUPERADMIN)
   // ============================================================================
+  async function getMonitoringVisibleBranches(db: ReturnType<typeof getMysqlPool>): Promise<string[]> {
+    try {
+      const [rows] = await db.execute<RowDataPacket[]>(
+        `SELECT \`setting_value_json\` FROM \`app_kv_settings\` WHERE \`setting_key\` = 'monitoring_visible_branches' LIMIT 1`
+      );
+      const parsed = safeJsonParse<unknown>(rows[0]?.setting_value_json);
+      if (Array.isArray(parsed)) {
+        return Array.from(
+          new Set(
+            parsed
+              .map((item) => String(item || '').trim())
+              .filter(Boolean)
+          )
+        );
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function getAllKnownBranchNames(db: ReturnType<typeof getMysqlPool>): Promise<string[]> {
+    const [branchNameRows] = await db.execute<RowDataPacket[]>(
+      `SELECT DISTINCT cabang FROM (
+         SELECT cabang FROM \`user_accounts\` WHERE cabang IS NOT NULL AND TRIM(cabang) <> '' AND LOWER(TRIM(cabang)) <> 'semua cabang'
+         UNION
+         SELECT cabang FROM \`transactions\` WHERE cabang IS NOT NULL AND TRIM(cabang) <> ''
+         UNION
+         SELECT cabang FROM \`debts\` WHERE cabang IS NOT NULL AND TRIM(cabang) <> ''
+         UNION
+         SELECT cabang FROM \`branch_balances\` WHERE cabang IS NOT NULL AND TRIM(cabang) <> ''
+       ) AS all_branches
+       ORDER BY cabang ASC`
+    );
+    return branchNameRows
+      .map((row) => String(row.cabang || '').trim())
+      .filter((c) => Boolean(c) && c.toLowerCase() !== 'semua cabang');
+  }
+
+  app.get('/api/monitoring/settings', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    try {
+      await ensureMysqlSchema();
+      const status = await getLiveUserPermissionsAndStatus(auth.userId, auth.role);
+      const isSuper = isSuperadminUser({ role: status.role });
+      const isMonRole = isMonitoringUser({ role: status.role });
+      const hasMenuPerm = Boolean(status.permissions?.menus?.monitoring);
+
+      if (!status.found || !status.isActive || (!isSuper && (!isMonRole || !hasMenuPerm))) {
+        return res.status(403).json({
+          success: false,
+          message: 'Akses ditolak untuk membaca pengaturan Monitoring Cabang.'
+        });
+      }
+
+      const db = getMysqlPool();
+      const [allBranches, visibleBranches] = await Promise.all([
+        getAllKnownBranchNames(db),
+        getMonitoringVisibleBranches(db)
+      ]);
+      return res.json({
+        success: true,
+        allBranches,
+        visibleBranches,
+        canManage: isSuper
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memuat pengaturan Monitoring Cabang.'
+      });
+    }
+  });
+
+  app.put('/api/monitoring/settings', requireAuth, requireSuperadmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const body = req.body || {};
+    const rawList = Array.isArray(body.visibleBranches) ? body.visibleBranches : [];
+    const visibleBranches = Array.from(
+      new Set(
+        rawList
+          .map((item: unknown) => String(item || '').trim())
+          .filter((item: string) => Boolean(item) && item.toLowerCase() !== 'semua cabang')
+      )
+    );
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const nowSql = formatSqlNowWib();
+      await db.execute(
+        `INSERT INTO \`app_kv_settings\` (\`setting_key\`, \`setting_value_json\`, \`updated_by\`, \`updated_at\`)
+         VALUES ('monitoring_visible_branches', ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           \`setting_value_json\` = VALUES(\`setting_value_json\`),
+           \`updated_by\` = VALUES(\`updated_by\`),
+           \`updated_at\` = VALUES(\`updated_at\`)`,
+        [JSON.stringify(visibleBranches), auth.username, nowSql]
+      );
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Update Peraturan Monitoring Cabang',
+        targetModule: 'Monitoring Cabang',
+        description:
+          visibleBranches.length === 0
+            ? 'Mengatur Monitoring Cabang menampilkan saldo semua cabang.'
+            : `Mengatur Monitoring Cabang hanya menampilkan cabang: ${visibleBranches.join(', ')}.`,
+        req
+      });
+
+      const allBranches = await getAllKnownBranchNames(db);
+      return res.json({
+        success: true,
+        allBranches,
+        visibleBranches,
+        canManage: true
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menyimpan pengaturan cabang Monitoring.'
+      });
+    }
+  });
+
   app.get('/api/monitoring/realtime', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const auth = req.auth!;
     try {
       await ensureMysqlSchema();
       const status = await getLiveUserPermissionsAndStatus(auth.userId, auth.role);
-      const isSuper = isSuperadminUser({ role: auth.role }) || isSuperadminUser({ role: status.role });
+      const isSuper = isSuperadminUser({ role: status.role });
       const isMonRole = isMonitoringUser({ role: status.role });
       const hasMenuPerm = Boolean(status.permissions?.menus?.monitoring);
 
-      if (!isSuper && (!status.found || !status.isActive || (!isMonRole && !hasMenuPerm))) {
+      if (!status.found || !status.isActive || (!isSuper && (!isMonRole || !hasMenuPerm))) {
         return res.status(403).json({
           success: false,
-          message: 'Akses ditolak. Fitur Monitoring Realtime hanya tersedia untuk role Monitoring atau Superadmin.'
+          message:
+            'Akses ditolak. Menu Monitoring Cabang hanya tersedia untuk akun role Monitoring yang diaktifkan oleh Superadmin.'
         });
       }
 
@@ -5027,6 +5333,14 @@ async function startServer() {
         debtAggMap.set(String(r.cabang || 'Default'), r);
       });
 
+      const configuredVisibleBranches = await getMonitoringVisibleBranches(db);
+      const visibleBranchKeySet = new Set(configuredVisibleBranches.map((c) => c.toLowerCase()));
+      const allBranches = branchNameRows
+        .map((row) => String(row.cabang || 'Default').trim() || 'Default')
+        .filter((c) => c.toLowerCase() !== 'semua cabang');
+      const isBranchAllowed = (branchName: string) =>
+        visibleBranchKeySet.size === 0 || visibleBranchKeySet.has(String(branchName || '').trim().toLowerCase());
+
       const branches = branchNameRows
         .map((row) => {
           const cabang = String(row.cabang || 'Default').trim() || 'Default';
@@ -5065,6 +5379,7 @@ async function startServer() {
             lastTransactionAt: trxAgg?.last_trx_at ? String(trxAgg.last_trx_at) : null
           };
         })
+        .filter((b) => isBranchAllowed(b.cabang))
         .sort((a, b) => {
           if (b.lastTransactionId !== a.lastTransactionId) {
             return b.lastTransactionId - a.lastTransactionId;
@@ -5174,18 +5489,30 @@ async function startServer() {
         newActivities = newActRows.map(mapMonitoringActivity);
       }
 
+      const renewedToken = maybeRenewMonitoringToken(auth, {
+        id: auth.userId,
+        accountKey: auth.accountKey,
+        username: auth.username,
+        role: status.role,
+        cabang: auth.cabang
+      });
+
       return res.json({
         success: true,
         serverTimeMs: Date.now(),
         todayDateWib,
         maxTransactionId,
         maxActivityId,
+        allBranches,
+        visibleBranches: configuredVisibleBranches,
+        canManageMonitoringSettings: isSuper,
+        ...(renewedToken ? { renewedToken } : {}),
         totals,
         branches,
-        mutations: latestTrxRows.map(mapMonitoringTrx),
-        newMutations,
-        activities: latestActivityRows.map(mapMonitoringActivity),
-        newActivities
+        mutations: latestTrxRows.map(mapMonitoringTrx).filter((m) => isBranchAllowed(m.cabang)),
+        newMutations: newMutations.filter((m) => isBranchAllowed(m.cabang)),
+        activities: latestActivityRows.map(mapMonitoringActivity).filter((a) => isBranchAllowed(a.cabang)),
+        newActivities: newActivities.filter((a) => isBranchAllowed(a.cabang))
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -5193,6 +5520,3087 @@ async function startServer() {
         message: err?.message || 'Gagal memuat data monitoring realtime semua cabang dari MySQL.'
       });
     }
+  });
+
+  // ============================================================================
+  // 10B. MIKROTIK SESSION MONITORING (PPPoE DATA USAGE, TRAFFIC REALTIME & WA NOTIF)
+  // ============================================================================
+  interface MikrotikRouterDbRow extends RowDataPacket {
+    id: number;
+    nama_router: string;
+    cabang: string;
+    monitoring_mode: string | null;
+    static_ips_json: string | null;
+    visible_cabangs_json: string | null;
+    host: string;
+    port: number;
+    use_tls: number | boolean;
+    username: string;
+    password_enc: string;
+    is_enabled: number | boolean;
+    last_status: string;
+    last_error: string | null;
+    router_identity: string | null;
+    router_version: string | null;
+    last_polled_at: string | null;
+    active_count: number;
+    created_by: string | null;
+    updated_at: string | null;
+  }
+
+  interface MikrotikRuntimeRouterState {
+    initialized: boolean;
+    lastPolledAtMs: number;
+    lastSecretsSyncAtMs: number;
+    prevRawByUser: Map<string, MikrotikRawPppoeSession>;
+    staticConnectedSinceMs: Map<string, number>;
+    activeSessions: MikrotikActiveSession[];
+    rxBps: number;
+    txBps: number;
+    rxBytes: number;
+    txBytes: number;
+    connectedSinceMs: number | null;
+    lastReachableStatus: 'online' | 'offline' | 'unknown';
+    consecutiveErrors: number;
+    lastDisconnectAlertAtMs: number;
+  }
+
+  function normalizeMikrotikMonitoringMode(raw: unknown): MikrotikMonitoringMode {
+    return String(raw || '').trim().toLowerCase() === 'ip_static' ? 'ip_static' : 'pppoe';
+  }
+
+  const DEFAULT_MIKROTIK_CONNECT_TEMPLATE = [
+    '🟢 *NOTIFIKASI PPPoE {{status}}*',
+    'HYPERBOOST NETWORK · Cabang *{{cabang}}*',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '👤 *Pelanggan:* {{nama_pelanggan}}',
+    '🔑 *User PPPoE:* `{{user_pppoe}}`',
+    '📡 *Router:* {{router}}',
+    '📅 *Tanggal:* {{tanggal}}',
+    '🕒 *Waktu:* {{waktu}}',
+    '🌐 *IP Address:* {{ip_address}}',
+    '🔗 *MAC / Caller-ID:* {{mac_address}}',
+    '⏱️ *Total Uptime:* {{uptime_terakhir}}',
+    '📊 *Data Usage:* {{data_usage}} (DL {{download_usage}} · UL {{upload_usage}})',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '_Pemberitahuan koneksi PPPoE otomatis via HYPERBOOST Monitoring._'
+  ].join('\n');
+
+  const DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE = [
+    '🔴 *NOTIFIKASI PPPoE {{status}}*',
+    'HYPERBOOST NETWORK · Cabang *{{cabang}}*',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '👤 *Pelanggan:* {{nama_pelanggan}}',
+    '🔑 *User PPPoE:* `{{user_pppoe}}`',
+    '📡 *Router:* {{router}}',
+    '📅 *Tanggal:* {{tanggal}}',
+    '🕒 *Waktu:* {{waktu}}',
+    '🌐 *IP Terakhir:* {{ip_address}}',
+    '🔗 *MAC / Caller-ID:* {{mac_address}}',
+    '⏱️ *Total Uptime Terakhir:* {{uptime_terakhir}}',
+    '📊 *Data Usage Terakhir:* {{data_usage}} (DL {{download_usage}} · UL {{upload_usage}})',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '_Pemberitahuan pemutusan PPPoE otomatis via HYPERBOOST Monitoring._'
+  ].join('\n');
+
+  const DEFAULT_ROUTER_DISCONNECT_TEMPLATE = [
+    '🚨 *PERINGATAN ROUTER MIKROTIK {{status}}*',
+    'HYPERBOOST NETWORK · Cabang *{{cabang}}*',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '📡 *Router:* {{router}}',
+    '🌐 *Host / Port:* {{host}}',
+    '📅 *Tanggal:* {{tanggal}}',
+    '🕒 *Waktu:* {{waktu}}',
+    '⏱️ *Uptime Koneksi Terakhir:* {{uptime_terakhir}}',
+    '📝 *Keterangan:* {{keterangan}}',
+    '━━━━━━━━━━━━━━━━━━━━━━',
+    '_Notifikasi otomatis ke Admin NOC Cabang {{cabang}}._'
+  ].join('\n');
+
+  const mikrotikRuntimeMap = new Map<number, MikrotikRuntimeRouterState>();
+  const mikrotikTrafficRing: Array<{
+    timestampMs: number;
+    timeLabel: string;
+    dateTimeLabel: string;
+    perRouter: Map<number, { cabang: string; rxBps: number; txBps: number; activeUsers: number }>;
+  }> = [];
+  const mikrotikWaLogs: MikrotikWaDeliveryLogItem[] = [];
+  let lastMikrotikClientViewAtMs = 0;
+  let isMikrotikPollRunning = false;
+  let lastMikrotikBackgroundRunAtMs = 0;
+
+  function appendMikrotikWaLog(item: MikrotikWaDeliveryLogItem) {
+    mikrotikWaLogs.unshift(item);
+    if (mikrotikWaLogs.length > 100) {
+      mikrotikWaLogs.length = 100;
+    }
+  }
+
+  function formatBytesServer(bytesRaw: number): string {
+    const bytes = Math.max(0, Number(bytesRaw) || 0);
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb.toFixed(1)} KB`;
+    const mb = kb / 1024;
+    if (mb < 1024) return `${mb.toFixed(2)} MB`;
+    const gb = mb / 1024;
+    if (gb < 1024) return `${gb.toFixed(2)} GB`;
+    return `${(gb / 1024).toFixed(2)} TB`;
+  }
+
+  function formatWibDateTimeParts(date = new Date()): {
+    tanggal: string;
+    waktu: string;
+    timeLabel: string;
+    dateTimeLabel: string;
+  } {
+    try {
+      const tanggal = new Intl.DateTimeFormat('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      }).format(date);
+      const timeLabel = new Intl.DateTimeFormat('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      })
+        .format(date)
+        .replace(/\./g, ':');
+      const waktu = `${timeLabel} WIB`;
+      return { tanggal, waktu, timeLabel, dateTimeLabel: `${tanggal} · ${waktu}` };
+    } catch {
+      const iso = date.toISOString();
+      return { tanggal: iso.slice(0, 10), waktu: iso.slice(11, 19), timeLabel: iso.slice(11, 19), dateTimeLabel: iso };
+    }
+  }
+
+  function parseVisibleCabangs(raw: unknown, fallbackCabang: string): string[] {
+    let arr: unknown[] = [];
+    if (Array.isArray(raw)) {
+      arr = raw;
+    } else if (typeof raw === 'string' && raw.trim()) {
+      const parsed = safeJsonParse(raw);
+      if (Array.isArray(parsed)) {
+        arr = parsed;
+      } else {
+        arr = raw.split(',');
+      }
+    }
+    const clean = Array.from(
+      new Set(
+        arr
+          .map((item) => String(item || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (clean.length > 0) return clean;
+    const fb = String(fallbackCabang || '').trim();
+    return fb ? [fb] : ['Semua Cabang'];
+  }
+
+  function mapMikrotikRouterPublic(r: MikrotikRouterDbRow) {
+    const routerId = Number(r.id);
+    const rt = mikrotikRuntimeMap.get(routerId);
+    const liveConn = getPersistentMikrotikStatus(routerId);
+    const isEnabled = r.is_enabled === null || r.is_enabled === undefined ? true : Boolean(Number(r.is_enabled));
+    const cabang = String(r.cabang || 'Pusat');
+    const monitoringMode = normalizeMikrotikMonitoringMode(r.monitoring_mode);
+    const staticIps = parseStaticIpTargets(r.static_ips_json);
+    const connectedSinceMs = isEnabled ? (liveConn.connectedSinceMs || rt?.connectedSinceMs || null) : null;
+    const isConnected = isEnabled && (liveConn.isConnected || String(r.last_status || '') === 'Online') && Boolean(connectedSinceMs);
+    const monitorUptimeSeconds = connectedSinceMs ? Math.max(0, Math.floor((Date.now() - connectedSinceMs) / 1000)) : 0;
+    const monitorUptime = connectedSinceMs ? formatSecondsToMikrotikUptime(monitorUptimeSeconds) : '-';
+    return {
+      id: routerId,
+      namaRouter: String(r.nama_router || ''),
+      cabang,
+      monitoringMode,
+      staticIps,
+      visibleCabangs: parseVisibleCabangs(r.visible_cabangs_json, cabang),
+      host: String(r.host || ''),
+      port: Number(r.port) || 8728,
+      useTls: Boolean(Number(r.use_tls)),
+      username: String(r.username || ''),
+      hasPassword: Boolean(String(r.password_enc || '').trim()),
+      isEnabled,
+      lastStatus: !isEnabled ? 'Nonaktif' : String(r.last_status || 'Belum Diuji'),
+      lastError: !isEnabled ? '' : r.last_error ? String(r.last_error) : '',
+      routerIdentity: r.router_identity ? String(r.router_identity) : '',
+      routerVersion: r.router_version ? String(r.router_version) : '',
+      lastPolledAt: r.last_polled_at ? String(r.last_polled_at) : null,
+      activeCount: !isEnabled ? 0 : Number(r.active_count) || 0,
+      rxBps: !isEnabled ? 0 : rt?.rxBps || 0,
+      txBps: !isEnabled ? 0 : rt?.txBps || 0,
+      rxBytes: !isEnabled ? 0 : rt?.rxBytes || 0,
+      txBytes: !isEnabled ? 0 : rt?.txBytes || 0,
+      isConnected,
+      connectedSinceMs,
+      monitorUptimeSeconds,
+      monitorUptime,
+      createdBy: r.created_by ? String(r.created_by) : '',
+      updatedAt: r.updated_at ? String(r.updated_at) : null
+    };
+  }
+
+  function mapMikrotikEventRow(r: RowDataPacket) {
+    return {
+      id: Number(r.id),
+      routerId: Number(r.router_id) || 0,
+      routerName: String(r.router_name || ''),
+      cabang: String(r.cabang || 'Pusat'),
+      pppoeUser: String(r.pppoe_user || ''),
+      eventType: (String(r.event_type) === 'Disconnect' ? 'Disconnect' : 'Connect') as 'Connect' | 'Disconnect',
+      ipAddress: r.ip_address ? String(r.ip_address) : '-',
+      callerId: r.caller_id ? String(r.caller_id) : '-',
+      uptime: r.uptime ? String(r.uptime) : '-',
+      rxBytes: Number(r.rx_bytes) || 0,
+      txBytes: Number(r.tx_bytes) || 0,
+      message: r.message ? String(r.message) : '',
+      createdAt: r.created_at_str ? String(r.created_at_str) : String(r.created_at || '')
+    };
+  }
+
+  function mapMikrotikContactRow(r: RowDataPacket): MikrotikPppoeContact {
+    return {
+      id: Number(r.id),
+      routerId: Number(r.router_id) || 0,
+      routerName: String(r.router_name || ''),
+      cabang: String(r.cabang || 'Pusat'),
+      pppoeUser: String(r.pppoe_user || ''),
+      customerName: r.customer_name ? String(r.customer_name) : '',
+      whatsappNumber: r.whatsapp_number ? String(r.whatsapp_number) : '',
+      lastIp: r.last_ip ? String(r.last_ip) : '-',
+      lastCallerId: r.last_caller_id ? String(r.last_caller_id) : '-',
+      lastUptime: r.last_uptime ? String(r.last_uptime) : '-',
+      lastRxBytes: Number(r.last_rx_bytes) || 0,
+      lastTxBytes: Number(r.last_tx_bytes) || 0,
+      isOnline: Boolean(Number(r.is_online)),
+      notifyWaEnabled: r.notify_wa_enabled === null || r.notify_wa_enabled === undefined ? true : Boolean(Number(r.notify_wa_enabled)),
+      lastSeenAt: r.last_seen_at_str ? String(r.last_seen_at_str) : r.last_seen_at ? String(r.last_seen_at) : null,
+      updatedAt: r.updated_at_str ? String(r.updated_at_str) : r.updated_at ? String(r.updated_at) : null
+    };
+  }
+
+  function canUserSeeMikrotikBranch(
+    isSuper: boolean,
+    userCabang: string,
+    routerCabang: string,
+    visibleCabangsRaw?: unknown
+  ): boolean {
+    if (isSuper) return true;
+    const uc = String(userCabang || '').trim().toLowerCase();
+    const rc = String(routerCabang || '').trim().toLowerCase();
+    const list = parseVisibleCabangs(visibleCabangsRaw, routerCabang).map((c) => c.toLowerCase());
+    if (rc === 'semua cabang' || list.includes('semua cabang') || list.includes('all') || list.includes('*')) {
+      return true;
+    }
+    if (uc && (list.includes(uc) || rc === uc)) {
+      return true;
+    }
+    return false;
+  }
+
+  async function ensureMikrotikAccess(
+    req: AuthenticatedRequest,
+    res: Response,
+    requireManage = false
+  ): Promise<{ ok: boolean; isSuperadmin: boolean; canManage: boolean; cabang: string }> {
+    const auth = req.auth!;
+    if (isSuperadminUser({ role: auth.role })) {
+      return { ok: true, isSuperadmin: true, canManage: true, cabang: auth.cabang };
+    }
+    const status = await getLiveUserPermissionsAndStatus(auth.userId, auth.role);
+    if (!status.found || !status.isActive) {
+      res.status(403).json({ success: false, message: 'Akun Anda tidak aktif atau tidak ditemukan.' });
+      return { ok: false, isSuperadmin: false, canManage: false, cabang: auth.cabang };
+    }
+    const hasMenu = Boolean(status.permissions?.menus?.mikrotikSession);
+    const hasManage = Boolean(status.permissions?.actions?.manageMikrotik);
+    if (!hasMenu) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak. Menu Mikrotik Session hanya diberikan melalui hak akses oleh Superadmin.'
+      });
+      return { ok: false, isSuperadmin: false, canManage: false, cabang: status.cabang };
+    }
+    if (requireManage && !hasManage) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak. Pengaturan router MikroTik hanya diizinkan untuk Superadmin atau akun yang diberi hak kelola.'
+      });
+      return { ok: false, isSuperadmin: false, canManage: false, cabang: status.cabang };
+    }
+    return { ok: true, isSuperadmin: false, canManage: hasManage, cabang: status.cabang };
+  }
+
+  function parseNocBranchNumbers(raw: unknown): Record<string, string> {
+    const parsed = safeJsonParse<unknown>(raw);
+    const out: Record<string, string> = {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const key = String(k || '').trim();
+        const val = String(v || '').trim();
+        if (key && val) {
+          out[key] = val;
+        }
+      }
+    }
+    return out;
+  }
+
+  function resolveNocReceiversForBranch(settings: MikrotikWaNotificationSettings, cabang: string) {
+    if (!settings.notifyNocEnabled) return [];
+    const targetBranch = String(cabang || '').trim().toLowerCase();
+    let branchRaw = '';
+    if (targetBranch && settings.nocBranchNumbers) {
+      for (const [k, v] of Object.entries(settings.nocBranchNumbers)) {
+        if (k.trim().toLowerCase() === targetBranch && String(v || '').trim()) {
+          branchRaw = String(v).trim();
+          break;
+        }
+      }
+    }
+    // Use ONLY branch-specific NOC numbers when configured for that branch; fall back to legacy global only if unconfigured
+    const effectiveRaw = branchRaw || String(settings.nocWhatsappNumbers || '').trim();
+    if (!effectiveRaw) return [];
+    return effectiveRaw
+      .split(/[\n,;]+/)
+      .map((n) => normalizeKirimiReceiver(n))
+      .filter((r) => r.valid);
+  }
+
+  async function getMikrotikNotificationSettings(db = getMysqlPool()): Promise<MikrotikWaNotificationSettings> {
+    const [rows] = await db.execute<RowDataPacket[]>(
+      `SELECT *, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at_str
+       FROM \`mikrotik_notification_settings\` WHERE \`id\` = 1 LIMIT 1`
+    );
+    const r = rows[0];
+    if (!r) {
+      return {
+        waEnabled: false,
+        notifyOnConnect: true,
+        notifyOnDisconnect: true,
+        notifyRouterDisconnect: true,
+        notifyRouterReconnect: true,
+        notifyCustomerEnabled: true,
+        notifyNocEnabled: true,
+        nocWhatsappNumbers: '',
+        nocBranchNumbers: {},
+        kirimiChannel: 'qr_standard',
+        kirimiDeviceId: '',
+        connectTemplate: DEFAULT_MIKROTIK_CONNECT_TEMPLATE,
+        disconnectTemplate: DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE,
+        routerDisconnectTemplate: DEFAULT_ROUTER_DISCONNECT_TEMPLATE,
+        updatedBy: '',
+        updatedAt: null
+      };
+    }
+    return {
+      waEnabled: Boolean(Number(r.wa_enabled)),
+      notifyOnConnect: r.notify_on_connect === null || r.notify_on_connect === undefined ? true : Boolean(Number(r.notify_on_connect)),
+      notifyOnDisconnect: r.notify_on_disconnect === null || r.notify_on_disconnect === undefined ? true : Boolean(Number(r.notify_on_disconnect)),
+      notifyRouterDisconnect: r.notify_router_disconnect === null || r.notify_router_disconnect === undefined ? true : Boolean(Number(r.notify_router_disconnect)),
+      notifyRouterReconnect: r.notify_router_reconnect === null || r.notify_router_reconnect === undefined ? true : Boolean(Number(r.notify_router_reconnect)),
+      notifyCustomerEnabled: r.notify_customer_enabled === null || r.notify_customer_enabled === undefined ? true : Boolean(Number(r.notify_customer_enabled)),
+      notifyNocEnabled: r.notify_noc_enabled === null || r.notify_noc_enabled === undefined ? true : Boolean(Number(r.notify_noc_enabled)),
+      nocWhatsappNumbers: r.noc_whatsapp_numbers ? String(r.noc_whatsapp_numbers) : '',
+      nocBranchNumbers: parseNocBranchNumbers(r.noc_branch_numbers_json),
+      kirimiChannel: r.kirimi_channel === 'qr_fast' ? 'qr_fast' : 'qr_standard',
+      kirimiDeviceId: r.kirimi_device_id ? String(r.kirimi_device_id) : '',
+      connectTemplate: r.connect_template ? String(r.connect_template) : DEFAULT_MIKROTIK_CONNECT_TEMPLATE,
+      disconnectTemplate: r.disconnect_template ? String(r.disconnect_template) : DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE,
+      routerDisconnectTemplate: r.router_disconnect_template
+        ? String(r.router_disconnect_template)
+        : DEFAULT_ROUTER_DISCONNECT_TEMPLATE,
+      updatedBy: r.updated_by ? String(r.updated_by) : '',
+      updatedAt: r.updated_at_str ? String(r.updated_at_str) : null
+    };
+  }
+
+  function renderMikrotikEventWaMessage(params: {
+    template: string;
+    eventType: 'Connect' | 'Disconnect';
+    pppoeUser: string;
+    customerName: string;
+    cabang: string;
+    routerName: string;
+    ipAddress: string;
+    callerId: string;
+    uptime: string;
+    rxBytes: number;
+    txBytes: number;
+  }): string {
+    const dt = formatWibDateTimeParts(new Date());
+    const totalBytes = Math.max(0, Number(params.rxBytes) || 0) + Math.max(0, Number(params.txBytes) || 0);
+    return renderWaTemplateServer(params.template, {
+      status: params.eventType.toUpperCase(),
+      user_pppoe: params.pppoeUser,
+      nama_pelanggan: params.customerName || params.pppoeUser,
+      cabang: params.cabang || 'Pusat',
+      router: params.routerName || '-',
+      tanggal: dt.tanggal,
+      waktu: dt.waktu,
+      data_usage: formatBytesServer(totalBytes),
+      download_usage: formatBytesServer(params.txBytes),
+      upload_usage: formatBytesServer(params.rxBytes),
+      uptime_terakhir: params.uptime || '-',
+      ip_address: params.ipAddress || '-',
+      mac_address: params.callerId || '-'
+    });
+  }
+
+  async function dispatchMikrotikEventsWa(
+    db: ReturnType<typeof getMysqlPool>,
+    routerId: number,
+    routerName: string,
+    cabang: string,
+    events: Array<{
+      pppoeUser: string;
+      customerLabel?: string;
+      eventType: 'Connect' | 'Disconnect';
+      ipAddress: string;
+      callerId: string;
+      uptime: string;
+      rxBytes: number;
+      txBytes: number;
+    }>
+  ): Promise<void> {
+    if (events.length === 0) return;
+    const { userCode, secret, defaultDeviceId } = getKirimiCredentials();
+    if (!userCode || !secret) return;
+
+    try {
+      const settings = await getMikrotikNotificationSettings(db);
+      if (!settings.waEnabled) return;
+
+      const eligibleEvents = events.filter((ev) =>
+        ev.eventType === 'Connect' ? settings.notifyOnConnect : settings.notifyOnDisconnect
+      );
+      if (eligibleEvents.length === 0) return;
+
+      const deviceId = await resolveQrDeviceId(settings.kirimiDeviceId, userCode, secret, defaultDeviceId);
+      if (!deviceId) {
+        appendMikrotikWaLog({
+          id: `mkwa_nodev_${Date.now()}`,
+          timestamp: formatWibTimestamp(),
+          eventType: eligibleEvents[0].eventType,
+          pppoeUser: eligibleEvents[0].pppoeUser,
+          routerName,
+          cabang,
+          targetRole: 'Admin NOC',
+          receiver: '-',
+          success: false,
+          message: 'Device ID Kirimi belum tersedia untuk mengirim notifikasi PPPoE / IP Static.'
+        });
+        return;
+      }
+
+      const uniqueUsers = Array.from(new Set(eligibleEvents.map((e) => e.pppoeUser)));
+      const contactByUser = new Map<string, { customerName: string; whatsappNumber: string; notifyWaEnabled: boolean }>();
+      if (uniqueUsers.length > 0) {
+        const placeholders = uniqueUsers.map(() => '?').join(',');
+        const [cRows] = await db.execute<RowDataPacket[]>(
+          `SELECT pppoe_user, customer_name, whatsapp_number, notify_wa_enabled
+           FROM \`mikrotik_pppoe_contacts\`
+           WHERE \`router_id\` = ? AND \`pppoe_user\` IN (${placeholders})`,
+          [routerId, ...uniqueUsers]
+        );
+        for (const cr of cRows) {
+          contactByUser.set(String(cr.pppoe_user || '').toLowerCase(), {
+            customerName: cr.customer_name ? String(cr.customer_name) : '',
+            whatsappNumber: cr.whatsapp_number ? String(cr.whatsapp_number) : '',
+            notifyWaEnabled: cr.notify_wa_enabled === null || cr.notify_wa_enabled === undefined ? true : Boolean(Number(cr.notify_wa_enabled))
+          });
+        }
+      }
+
+      const nocTargets = resolveNocReceiversForBranch(settings, cabang);
+
+      const endpoint = settings.kirimiChannel === 'qr_fast' ? '/v1/send-message-fast' : '/v1/send-message';
+
+      for (let i = 0; i < eligibleEvents.length; i++) {
+        const ev = eligibleEvents[i];
+        const contact = contactByUser.get(ev.pppoeUser.toLowerCase());
+        const template = ev.eventType === 'Connect' ? settings.connectTemplate : settings.disconnectTemplate;
+        const messageText = renderMikrotikEventWaMessage({
+          template,
+          eventType: ev.eventType,
+          pppoeUser: ev.pppoeUser,
+          customerName: contact?.customerName || ev.customerLabel || ev.pppoeUser,
+          cabang,
+          routerName,
+          ipAddress: ev.ipAddress,
+          callerId: ev.callerId,
+          uptime: ev.uptime,
+          rxBytes: ev.rxBytes,
+          txBytes: ev.txBytes
+        });
+
+        const recipients: Array<{ receiver: string; role: 'Pelanggan' | 'Admin NOC' }> = [];
+        const seen = new Set<string>();
+
+        if (settings.notifyCustomerEnabled && contact && contact.notifyWaEnabled && contact.whatsappNumber) {
+          const normCust = normalizeKirimiReceiver(contact.whatsappNumber);
+          if (normCust.valid && !seen.has(normCust.receiver)) {
+            seen.add(normCust.receiver);
+            recipients.push({ receiver: normCust.receiver, role: 'Pelanggan' });
+          }
+        }
+
+        for (const noc of nocTargets) {
+          if (!seen.has(noc.receiver)) {
+            seen.add(noc.receiver);
+            recipients.push({ receiver: noc.receiver, role: 'Admin NOC' });
+          }
+        }
+
+        for (let rIdx = 0; rIdx < recipients.length; rIdx++) {
+          const rec = recipients[rIdx];
+          const clientMsgId = sanitizeClientMsgId(
+            `mk_${routerId}_${ev.eventType.toLowerCase()}_${ev.pppoeUser}_${Date.now()}_${i}_${rIdx}`
+          );
+          try {
+            const { body: kirimiRes } = await postToKirimi(
+              endpoint,
+              {
+                user_code: userCode,
+                secret,
+                device_id: deviceId,
+                receiver: rec.receiver,
+                message: messageText,
+                clientMsgId
+              },
+              { 'Idempotency-Key': clientMsgId }
+            );
+            appendMikrotikWaLog({
+              id: clientMsgId,
+              timestamp: formatWibTimestamp(),
+              eventType: ev.eventType,
+              pppoeUser: ev.pppoeUser,
+              routerName,
+              cabang,
+              targetRole: rec.role,
+              receiver: rec.receiver,
+              success: Boolean(kirimiRes?.success),
+              message: kirimiRes?.message || (kirimiRes?.success ? 'Terkirim ke WhatsApp' : 'Gagal kirim WhatsApp')
+            });
+          } catch (sendErr: any) {
+            appendMikrotikWaLog({
+              id: clientMsgId,
+              timestamp: formatWibTimestamp(),
+              eventType: ev.eventType,
+              pppoeUser: ev.pppoeUser,
+              routerName,
+              cabang,
+              targetRole: rec.role,
+              receiver: rec.receiver,
+              success: false,
+              message: sendErr?.message || 'Timeout saat mengirim ke Kirimi API'
+            });
+          }
+        }
+      }
+    } catch {
+      // Never crash poller on WA notification error
+    }
+  }
+
+  async function dispatchRouterConnectionAlertWa(
+    db: ReturnType<typeof getMysqlPool>,
+    routerId: number,
+    routerName: string,
+    cabang: string,
+    host: string,
+    port: number,
+    eventType: 'Router Disconnect' | 'Router Reconnect',
+    detailMessage: string,
+    lastUptime: string
+  ): Promise<void> {
+    const { userCode, secret, defaultDeviceId } = getKirimiCredentials();
+    if (!userCode || !secret) return;
+
+    try {
+      const settings = await getMikrotikNotificationSettings(db);
+      if (!settings.waEnabled) return;
+      if (eventType === 'Router Disconnect' && !settings.notifyRouterDisconnect) return;
+      if (eventType === 'Router Reconnect' && !settings.notifyRouterReconnect) return;
+
+      const nocTargets = resolveNocReceiversForBranch(settings, cabang);
+      if (nocTargets.length === 0) return;
+
+      const deviceId = await resolveQrDeviceId(settings.kirimiDeviceId, userCode, secret, defaultDeviceId);
+      if (!deviceId) return;
+
+      const dt = formatWibDateTimeParts(new Date());
+      const statusLabel = eventType === 'Router Disconnect' ? 'TERPUTUS' : 'TERHUBUNG KEMBALI';
+      const template =
+        eventType === 'Router Disconnect'
+          ? settings.routerDisconnectTemplate || DEFAULT_ROUTER_DISCONNECT_TEMPLATE
+          : [
+              '🟢 *ROUTER MIKROTIK {{status}}*',
+              'HYPERBOOST NETWORK · Cabang *{{cabang}}*',
+              '━━━━━━━━━━━━━━━━━━━━━━',
+              '📡 *Router:* {{router}}',
+              '🌐 *Host / Port:* {{host}}',
+              '📅 *Tanggal:* {{tanggal}}',
+              '🕒 *Waktu:* {{waktu}}',
+              '📝 *Keterangan:* {{keterangan}}',
+              '━━━━━━━━━━━━━━━━━━━━━━',
+              '_Notifikasi otomatis ke Admin NOC Cabang {{cabang}}._'
+            ].join('\n');
+
+      const messageText = renderWaTemplateServer(template, {
+        status: statusLabel,
+        router: routerName || '-',
+        cabang: cabang || 'Pusat',
+        host: `${host}:${port}`,
+        tanggal: dt.tanggal,
+        waktu: dt.waktu,
+        uptime_terakhir: lastUptime || '-',
+        keterangan: detailMessage || '-'
+      });
+
+      const endpoint = settings.kirimiChannel === 'qr_fast' ? '/v1/send-message-fast' : '/v1/send-message';
+      for (let rIdx = 0; rIdx < nocTargets.length; rIdx++) {
+        const rec = nocTargets[rIdx];
+        const clientMsgId = sanitizeClientMsgId(
+          `mkrtr_${routerId}_${eventType === 'Router Disconnect' ? 'down' : 'up'}_${Date.now()}_${rIdx}`
+        );
+        try {
+          const { body: kirimiRes } = await postToKirimi(
+            endpoint,
+            {
+              user_code: userCode,
+              secret,
+              device_id: deviceId,
+              receiver: rec.receiver,
+              message: messageText,
+              clientMsgId
+            },
+            { 'Idempotency-Key': clientMsgId }
+          );
+          appendMikrotikWaLog({
+            id: clientMsgId,
+            timestamp: formatWibTimestamp(),
+            eventType,
+            pppoeUser: routerName,
+            routerName,
+            cabang,
+            targetRole: 'Admin NOC',
+            receiver: rec.receiver,
+            success: Boolean(kirimiRes?.success),
+            message: kirimiRes?.message || (kirimiRes?.success ? 'Terkirim ke Admin NOC' : 'Gagal kirim WA')
+          });
+        } catch (sendErr: any) {
+          appendMikrotikWaLog({
+            id: clientMsgId,
+            timestamp: formatWibTimestamp(),
+            eventType,
+            pppoeUser: routerName,
+            routerName,
+            cabang,
+            targetRole: 'Admin NOC',
+            receiver: rec.receiver,
+            success: false,
+            message: sendErr?.message || 'Timeout saat mengirim ke Kirimi API'
+          });
+        }
+      }
+    } catch {
+      // Never crash poller on router WA alert error
+    }
+  }
+
+  async function syncRouterContactsToMysql(
+    db: ReturnType<typeof getMysqlPool>,
+    routerId: number,
+    routerName: string,
+    cabang: string,
+    monitoringMode: MikrotikMonitoringMode,
+    staticIps: MikrotikStaticIpTarget[],
+    activeSessions: MikrotikActiveSession[],
+    secrets: Array<{ pppoeUser: string; callerId: string; comment: string }>,
+    syncSecretsNow: boolean,
+    nowSql: string
+  ): Promise<void> {
+    try {
+      const chunkSize = 80;
+      const activeNames = new Set<string>();
+
+      for (let i = 0; i < activeSessions.length; i += chunkSize) {
+        const batch = activeSessions.slice(i, i + chunkSize);
+        const placeholders: string[] = [];
+        const values: any[] = [];
+        for (const s of batch) {
+          activeNames.add(s.pppoeUser.toLowerCase());
+          const labelValue =
+            s.customerLabel && s.customerLabel !== s.pppoeUser ? s.customerLabel.slice(0, 160) : null;
+          placeholders.push('(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)');
+          values.push(
+            routerId,
+            routerName.slice(0, 120),
+            cabang.slice(0, 100),
+            s.pppoeUser.slice(0, 160),
+            labelValue,
+            s.address.slice(0, 64),
+            s.callerId.slice(0, 80),
+            s.uptime.slice(0, 80),
+            Math.max(0, Math.round(s.rxBytes)),
+            Math.max(0, Math.round(s.txBytes)),
+            nowSql,
+            nowSql
+          );
+        }
+        if (placeholders.length > 0) {
+          await db.execute(
+            `INSERT INTO \`mikrotik_pppoe_contacts\`
+             (\`router_id\`, \`router_name\`, \`cabang\`, \`pppoe_user\`, \`customer_name\`, \`last_ip\`, \`last_caller_id\`, \`last_uptime\`, \`last_rx_bytes\`, \`last_tx_bytes\`, \`is_online\`, \`last_seen_at\`, \`updated_at\`)
+             VALUES ${placeholders.join(', ')}
+             ON DUPLICATE KEY UPDATE
+               \`router_name\` = VALUES(\`router_name\`),
+               \`cabang\` = VALUES(\`cabang\`),
+               \`customer_name\` = COALESCE(NULLIF(\`customer_name\`, ''), VALUES(\`customer_name\`)),
+               \`last_ip\` = VALUES(\`last_ip\`),
+               \`last_caller_id\` = VALUES(\`last_caller_id\`),
+               \`last_uptime\` = VALUES(\`last_uptime\`),
+               \`last_rx_bytes\` = VALUES(\`last_rx_bytes\`),
+               \`last_tx_bytes\` = VALUES(\`last_tx_bytes\`),
+               \`is_online\` = 1,
+               \`last_seen_at\` = VALUES(\`last_seen_at\`),
+               \`updated_at\` = VALUES(\`updated_at\`)`,
+            values
+          );
+        }
+      }
+
+      if (syncSecretsNow && secrets.length > 0) {
+        const offlineSecrets = secrets.filter((sec) => !activeNames.has(sec.pppoeUser.toLowerCase()));
+        for (let i = 0; i < offlineSecrets.length; i += chunkSize) {
+          const batch = offlineSecrets.slice(i, i + chunkSize);
+          const placeholders: string[] = [];
+          const values: any[] = [];
+          for (const sec of batch) {
+            placeholders.push('(?, ?, ?, ?, ?, ?, ?, 0, ?)');
+            values.push(
+              routerId,
+              routerName.slice(0, 120),
+              cabang.slice(0, 100),
+              sec.pppoeUser.slice(0, 160),
+              sec.comment ? sec.comment.slice(0, 160) : null,
+              monitoringMode === 'ip_static' ? sec.pppoeUser.slice(0, 64) : null,
+              sec.callerId ? sec.callerId.slice(0, 80) : null,
+              nowSql
+            );
+          }
+          if (placeholders.length > 0) {
+            await db.execute(
+              `INSERT INTO \`mikrotik_pppoe_contacts\`
+               (\`router_id\`, \`router_name\`, \`cabang\`, \`pppoe_user\`, \`customer_name\`, \`last_ip\`, \`last_caller_id\`, \`is_online\`, \`updated_at\`)
+               VALUES ${placeholders.join(', ')}
+               ON DUPLICATE KEY UPDATE
+                 \`router_name\` = VALUES(\`router_name\`),
+                 \`cabang\` = VALUES(\`cabang\`),
+                 \`customer_name\` = COALESCE(NULLIF(\`customer_name\`, ''), VALUES(\`customer_name\`)),
+                 \`last_ip\` = COALESCE(NULLIF(VALUES(\`last_ip\`), ''), \`last_ip\`),
+                 \`is_online\` = 0,
+                 \`updated_at\` = VALUES(\`updated_at\`)`,
+              values
+            );
+          }
+        }
+      }
+
+      if (monitoringMode === 'ip_static' && syncSecretsNow && staticIps.length > 0) {
+        const ipList = staticIps.map((t) => t.ip);
+        const keepPlaceholders = ipList.map(() => '?').join(',');
+        await db.execute(
+          `DELETE FROM \`mikrotik_pppoe_contacts\`
+           WHERE \`router_id\` = ? AND \`pppoe_user\` NOT IN (${keepPlaceholders})`,
+          [routerId, ...ipList]
+        );
+      }
+
+      // Ensure users who just disconnected (present in contacts with is_online=1 but absent from activeSessions) become offline
+      if (activeSessions.length === 0) {
+        await db.execute(
+          `UPDATE \`mikrotik_pppoe_contacts\` SET \`is_online\` = 0 WHERE \`router_id\` = ? AND \`is_online\` = 1`,
+          [routerId]
+        );
+      } else {
+        const activeUserList = activeSessions.map((s) => s.pppoeUser);
+        const notInPlaceholders = activeUserList.map(() => '?').join(',');
+        await db.execute(
+          `UPDATE \`mikrotik_pppoe_contacts\`
+           SET \`is_online\` = 0
+           WHERE \`router_id\` = ? AND \`is_online\` = 1 AND \`pppoe_user\` NOT IN (${notInPlaceholders})`,
+          [routerId, ...activeUserList]
+        );
+      }
+    } catch {
+      // Non-fatal contact sync error
+    }
+  }
+
+  async function pollEnabledMikrotikRouters(targetRouterId?: number): Promise<void> {
+    if (!isMysqlConfigured() || isMikrotikPollRunning) return;
+    isMikrotikPollRunning = true;
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [routerRows] = await db.execute<MikrotikRouterDbRow[]>(
+        targetRouterId
+          ? `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? AND \`is_enabled\` = 1`
+          : `SELECT * FROM \`mikrotik_routers\` WHERE \`is_enabled\` = 1 ORDER BY \`id\` ASC`,
+        targetRouterId ? [targetRouterId] : []
+      );
+
+      if (routerRows.length === 0) return;
+
+      const sampleTimestamp = Date.now();
+      const dtParts = formatWibDateTimeParts(new Date(sampleTimestamp));
+      const samplePerRouter = new Map<number, { cabang: string; rxBps: number; txBps: number; activeUsers: number }>();
+
+      await Promise.all(
+        routerRows.map(async (routerRow) => {
+          const routerId = Number(routerRow.id);
+          const routerName = String(routerRow.nama_router || routerRow.host);
+          const cabang = String(routerRow.cabang || 'Pusat');
+          const monitoringMode = normalizeMikrotikMonitoringMode(routerRow.monitoring_mode);
+          const staticIps = parseStaticIpTargets(routerRow.static_ips_json);
+          const plainPassword = decryptMikrotikPassword(routerRow.password_enc);
+          const nowSql = formatSqlNowWib();
+
+          if (!plainPassword) {
+            await db.execute(
+              `UPDATE \`mikrotik_routers\`
+               SET \`last_status\` = 'Error', \`last_error\` = ?, \`last_polled_at\` = ?
+               WHERE \`id\` = ?`,
+              ['Password API router tidak dapat didekripsi. Silakan simpan ulang password router.', nowSql, routerId]
+            );
+            return;
+          }
+
+          let state = mikrotikRuntimeMap.get(routerId);
+          if (!state) {
+            state = {
+              initialized: false,
+              lastPolledAtMs: 0,
+              lastSecretsSyncAtMs: 0,
+              prevRawByUser: new Map(),
+              staticConnectedSinceMs: new Map(),
+              activeSessions: [],
+              rxBps: 0,
+              txBps: 0,
+              rxBytes: 0,
+              txBytes: 0,
+              connectedSinceMs: null,
+              lastReachableStatus: 'unknown',
+              consecutiveErrors: 0,
+              lastDisconnectAlertAtMs: 0
+            };
+            mikrotikRuntimeMap.set(routerId, state);
+          }
+
+          try {
+            const snapshot = await fetchMikrotikPppoeSnapshot(
+              {
+                host: String(routerRow.host),
+                port: Number(routerRow.port) || 8728,
+                useTls: Boolean(Number(routerRow.use_tls)),
+                username: String(routerRow.username),
+                password: plainPassword,
+                timeoutMs: 4500,
+                monitoringMode,
+                staticIps
+              },
+              routerId
+            );
+
+            const elapsedSec = state.lastPolledAtMs > 0 ? Math.max(0.5, (sampleTimestamp - state.lastPolledAtMs) / 1000) : 0;
+            const currentByUser = new Map<string, MikrotikRawPppoeSession>();
+            snapshot.sessions.forEach((sess) => {
+              if (sess.pppoeUser) {
+                if (monitoringMode === 'ip_static') {
+                  const key = sess.pppoeUser.toLowerCase();
+                  let sinceMs = state!.staticConnectedSinceMs.get(key);
+                  if (!sinceMs) {
+                    sinceMs = sampleTimestamp;
+                    state!.staticConnectedSinceMs.set(key, sinceMs);
+                  }
+                  const uptimeSec = Math.max(0, Math.floor((sampleTimestamp - sinceMs) / 1000));
+                  sess.uptimeSeconds = uptimeSec;
+                  sess.uptime = formatSecondsToMikrotikUptime(uptimeSec);
+                }
+                currentByUser.set(sess.pppoeUser.toLowerCase(), sess);
+              }
+            });
+
+            if (monitoringMode === 'ip_static') {
+              for (const key of Array.from(state.staticConnectedSinceMs.keys())) {
+                if (!currentByUser.has(key)) {
+                  state.staticConnectedSinceMs.delete(key);
+                }
+              }
+            }
+
+            // Detect Connect / Disconnect events only after initial baseline is established
+            if (state.initialized) {
+              const eventsToInsert: Array<{
+                pppoeUser: string;
+                customerLabel?: string;
+                eventType: 'Connect' | 'Disconnect';
+                ipAddress: string;
+                callerId: string;
+                uptime: string;
+                rxBytes: number;
+                txBytes: number;
+                message: string;
+              }> = [];
+
+              const formatUserLabel = (s: MikrotikRawPppoeSession) =>
+                s.customerLabel && s.customerLabel !== s.pppoeUser
+                  ? `${s.customerLabel} (${s.pppoeUser})`
+                  : s.pppoeUser;
+
+              for (const [userKey, prevSess] of state.prevRawByUser.entries()) {
+                const currSess = currentByUser.get(userKey);
+                if (!currSess) {
+                  eventsToInsert.push({
+                    pppoeUser: prevSess.pppoeUser,
+                    customerLabel: prevSess.customerLabel,
+                    eventType: 'Disconnect',
+                    ipAddress: prevSess.address,
+                    callerId: prevSess.callerId,
+                    uptime: prevSess.uptime,
+                    rxBytes: prevSess.rxBytes,
+                    txBytes: prevSess.txBytes,
+                    message:
+                      monitoringMode === 'ip_static'
+                        ? `IP Static ${formatUserLabel(prevSess)} terputus dari ${routerName} (Uptime: ${prevSess.uptime})`
+                        : `User PPPoE ${prevSess.pppoeUser} terputus dari ${routerName} (IP: ${prevSess.address}, Uptime: ${prevSess.uptime})`
+                  });
+                } else if (
+                  prevSess.sessionId &&
+                  currSess.sessionId &&
+                  prevSess.sessionId !== currSess.sessionId
+                ) {
+                  eventsToInsert.push({
+                    pppoeUser: prevSess.pppoeUser,
+                    customerLabel: prevSess.customerLabel,
+                    eventType: 'Disconnect',
+                    ipAddress: prevSess.address,
+                    callerId: prevSess.callerId,
+                    uptime: prevSess.uptime,
+                    rxBytes: prevSess.rxBytes,
+                    txBytes: prevSess.txBytes,
+                    message: `Sesi lama PPPoE ${prevSess.pppoeUser} berakhir (reconnect)`
+                  });
+                  eventsToInsert.push({
+                    pppoeUser: currSess.pppoeUser,
+                    customerLabel: currSess.customerLabel,
+                    eventType: 'Connect',
+                    ipAddress: currSess.address,
+                    callerId: currSess.callerId,
+                    uptime: currSess.uptime,
+                    rxBytes: currSess.rxBytes,
+                    txBytes: currSess.txBytes,
+                    message: `User PPPoE ${currSess.pppoeUser} terhubung kembali ke ${routerName} (IP: ${currSess.address})`
+                  });
+                }
+              }
+
+              for (const [userKey, currSess] of currentByUser.entries()) {
+                if (!state.prevRawByUser.has(userKey)) {
+                  eventsToInsert.push({
+                    pppoeUser: currSess.pppoeUser,
+                    customerLabel: currSess.customerLabel,
+                    eventType: 'Connect',
+                    ipAddress: currSess.address,
+                    callerId: currSess.callerId,
+                    uptime: currSess.uptime,
+                    rxBytes: currSess.rxBytes,
+                    txBytes: currSess.txBytes,
+                    message:
+                      monitoringMode === 'ip_static'
+                        ? `IP Static ${formatUserLabel(currSess)} terhubung ke ${routerName} (MAC: ${currSess.callerId})`
+                        : `User PPPoE ${currSess.pppoeUser} terhubung ke ${routerName} (IP: ${currSess.address}, MAC: ${currSess.callerId})`
+                  });
+                }
+              }
+
+              if (eventsToInsert.length > 0) {
+                for (const ev of eventsToInsert.slice(0, 60)) {
+                  await db.execute(
+                    `INSERT INTO \`mikrotik_session_events\`
+                     (\`router_id\`, \`router_name\`, \`cabang\`, \`pppoe_user\`, \`event_type\`, \`ip_address\`, \`caller_id\`, \`uptime\`, \`rx_bytes\`, \`tx_bytes\`, \`message\`, \`created_at\`)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [
+                      routerId,
+                      routerName,
+                      cabang,
+                      ev.pppoeUser,
+                      ev.eventType,
+                      ev.ipAddress,
+                      ev.callerId,
+                      ev.uptime,
+                      Math.round(ev.rxBytes),
+                      Math.round(ev.txBytes),
+                      ev.message,
+                      nowSql
+                    ]
+                  );
+                }
+
+                // Dispatch WhatsApp notifications asynchronously (Customer + Admin NOC)
+                void dispatchMikrotikEventsWa(db, routerId, routerName, cabang, eventsToInsert.slice(0, 20));
+              }
+            }
+
+            let routerRxBps = 0;
+            let routerTxBps = 0;
+            let routerRxBytes = 0;
+            let routerTxBytes = 0;
+            const enrichedSessions: MikrotikActiveSession[] = snapshot.sessions.map((sess) => {
+              const prevSess = state!.prevRawByUser.get(sess.pppoeUser.toLowerCase());
+              let rxBps = sess.rxBps;
+              let txBps = sess.txBps;
+
+              if (
+                elapsedSec >= 0.5 &&
+                elapsedSec <= 30 &&
+                prevSess &&
+                prevSess.sessionId === sess.sessionId
+              ) {
+                if (rxBps === 0 && sess.rxBytes > prevSess.rxBytes) {
+                  rxBps = Math.round(((sess.rxBytes - prevSess.rxBytes) * 8) / elapsedSec);
+                }
+                if (txBps === 0 && sess.txBytes > prevSess.txBytes) {
+                  txBps = Math.round(((sess.txBytes - prevSess.txBytes) * 8) / elapsedSec);
+                }
+              }
+
+              routerRxBps += rxBps;
+              routerTxBps += txBps;
+              routerRxBytes += sess.rxBytes;
+              routerTxBytes += sess.txBytes;
+
+              return {
+                key: `${routerId}:${sess.pppoeUser}:${sess.sessionId}`,
+                routerId,
+                routerName,
+                cabang,
+                monitoringMode,
+                customerLabel: sess.customerLabel,
+                sessionId: sess.sessionId,
+                pppoeUser: sess.pppoeUser,
+                service: sess.service,
+                callerId: sess.callerId,
+                address: sess.address,
+                uptime: sess.uptime,
+                uptimeSeconds: sess.uptimeSeconds,
+                interfaceName: sess.interfaceName,
+                rxBytes: sess.rxBytes,
+                txBytes: sess.txBytes,
+                totalBytes: sess.rxBytes + sess.txBytes,
+                rxBps,
+                txBps,
+                totalBps: rxBps + txBps,
+                encoding: sess.encoding
+              };
+            });
+
+            const syncSecretsNow =
+              Boolean(targetRouterId) ||
+              state.lastSecretsSyncAtMs === 0 ||
+              sampleTimestamp - state.lastSecretsSyncAtMs >= 25_000;
+
+            state.initialized = true;
+            state.lastPolledAtMs = sampleTimestamp;
+            if (syncSecretsNow) {
+              state.lastSecretsSyncAtMs = sampleTimestamp;
+            }
+            state.prevRawByUser = currentByUser;
+            state.activeSessions = enrichedSessions;
+            state.rxBps = routerRxBps;
+            state.txBps = routerTxBps;
+            state.rxBytes = routerRxBytes;
+            state.txBytes = routerTxBytes;
+            const prevReachable = state.lastReachableStatus;
+            state.lastReachableStatus = 'online';
+            state.consecutiveErrors = 0;
+            state.connectedSinceMs = snapshot.connectedSinceMs || state.connectedSinceMs || sampleTimestamp;
+
+            if (prevReachable === 'offline') {
+              void dispatchRouterConnectionAlertWa(
+                db,
+                routerId,
+                routerName,
+                cabang,
+                String(routerRow.host),
+                Number(routerRow.port) || 8728,
+                'Router Reconnect',
+                'Koneksi API router MikroTik ke server monitoring telah kembali normal.',
+                '-'
+              );
+            }
+
+            samplePerRouter.set(routerId, {
+              cabang,
+              rxBps: routerRxBps,
+              txBps: routerTxBps,
+              activeUsers: enrichedSessions.length
+            });
+
+            await syncRouterContactsToMysql(
+              db,
+              routerId,
+              routerName,
+              cabang,
+              monitoringMode,
+              staticIps,
+              enrichedSessions,
+              snapshot.secrets || [],
+              syncSecretsNow,
+              nowSql
+            );
+
+            await db.execute(
+              `UPDATE \`mikrotik_routers\`
+               SET \`last_status\` = 'Online',
+                   \`last_error\` = NULL,
+                   \`router_identity\` = ?,
+                   \`router_version\` = ?,
+                   \`last_polled_at\` = ?,
+                   \`active_count\` = ?
+               WHERE \`id\` = ?`,
+              [snapshot.identity, snapshot.version || null, nowSql, enrichedSessions.length, routerId]
+            );
+          } catch (pollErr: any) {
+            const errMsg = String(pollErr?.message || 'Gagal terhubung ke MikroTik').slice(0, 500);
+            const prevUptime = state.connectedSinceMs
+              ? formatSecondsToMikrotikUptime(Math.floor((Date.now() - state.connectedSinceMs) / 1000))
+              : '-';
+            state.consecutiveErrors = (state.consecutiveErrors || 0) + 1;
+            const wasOnline = state.lastReachableStatus === 'online';
+            const shouldAlertDisconnect =
+              (wasOnline || state.consecutiveErrors >= 2) &&
+              state.lastReachableStatus !== 'offline' &&
+              Date.now() - (state.lastDisconnectAlertAtMs || 0) > 60_000;
+
+            state.connectedSinceMs = null;
+            if (shouldAlertDisconnect) {
+              state.lastReachableStatus = 'offline';
+              state.lastDisconnectAlertAtMs = Date.now();
+              void dispatchRouterConnectionAlertWa(
+                db,
+                routerId,
+                routerName,
+                cabang,
+                String(routerRow.host),
+                Number(routerRow.port) || 8728,
+                'Router Disconnect',
+                errMsg,
+                prevUptime
+              );
+            } else if (state.consecutiveErrors >= 2) {
+              state.lastReachableStatus = 'offline';
+            }
+
+            await db.execute(
+              `UPDATE \`mikrotik_routers\`
+               SET \`last_status\` = 'Error',
+                   \`last_error\` = ?,
+                   \`last_polled_at\` = ?
+               WHERE \`id\` = ?`,
+              [errMsg, nowSql, routerId]
+            );
+          }
+        })
+      );
+
+      if (samplePerRouter.size > 0) {
+        mikrotikTrafficRing.push({
+          timestampMs: sampleTimestamp,
+          timeLabel: dtParts.timeLabel,
+          dateTimeLabel: dtParts.dateTimeLabel,
+          perRouter: samplePerRouter
+        });
+        if (mikrotikTrafficRing.length > 60) {
+          mikrotikTrafficRing.splice(0, mikrotikTrafficRing.length - 60);
+        }
+      }
+    } catch {
+      // ignore non-fatal poll cycle errors
+    } finally {
+      isMikrotikPollRunning = false;
+    }
+  }
+
+  // Lightweight background interval for Connect/Disconnect detection on Debian
+  setInterval(() => {
+    if (!isMysqlConfigured()) return;
+    const now = Date.now();
+    const isClientActive = now - lastMikrotikClientViewAtMs < 25_000;
+    const minGapMs = isClientActive ? 3500 : 15_000;
+    if (now - lastMikrotikBackgroundRunAtMs < minGapMs) return;
+    lastMikrotikBackgroundRunAtMs = now;
+    void pollEnabledMikrotikRouters();
+  }, 3500);
+
+  app.get('/api/mikrotik/routers', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+    try {
+      await ensureMysqlSchema();
+      const [rows] = await getMysqlPool().execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` ORDER BY \`cabang\` ASC, \`nama_router\` ASC`
+      );
+      const visible = rows
+        .filter((r) => canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, r.cabang, r.visible_cabangs_json))
+        .map(mapMikrotikRouterPublic);
+      return res.json({ success: true, canManage: access.canManage, routers: visible });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memuat daftar router MikroTik.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const body = req.body || {};
+    const host = normalizeMikrotikHost(String(body.host || ''));
+    const port = normalizeMikrotikPort(body.port, 8728);
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : port === 8729;
+    const username = String(body.username || '').trim();
+    let password = String(body.password || '');
+    const routerId = Number(body.routerId || 0);
+    let monitoringMode = normalizeMikrotikMonitoringMode(body.monitoringMode);
+    let staticIps = parseStaticIpTargets(body.staticIps).slice(0, 200);
+
+    if (routerId > 0) {
+      try {
+        await ensureMysqlSchema();
+        const [rows] = await getMysqlPool().execute<MikrotikRouterDbRow[]>(
+          `SELECT password_enc, monitoring_mode, static_ips_json FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+          [routerId]
+        );
+        if (!password && rows[0]?.password_enc) {
+          password = decryptMikrotikPassword(rows[0].password_enc);
+        }
+        if (body.monitoringMode === undefined && rows[0]?.monitoring_mode) {
+          monitoringMode = normalizeMikrotikMonitoringMode(rows[0].monitoring_mode);
+        }
+        if (body.staticIps === undefined && rows[0]?.static_ips_json) {
+          staticIps = parseStaticIpTargets(rows[0].static_ips_json).slice(0, 200);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!host || !username || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Host IP MikroTik, username API, dan password wajib diisi untuk uji koneksi.'
+      });
+    }
+
+    try {
+      const result = await testMikrotikConnection({
+        host,
+        port,
+        useTls,
+        username,
+        password,
+        timeoutMs: 5000,
+        monitoringMode,
+        staticIps
+      });
+      if (routerId > 0) {
+        const nowSql = formatSqlNowWib();
+        await getMysqlPool().execute(
+          `UPDATE \`mikrotik_routers\`
+           SET \`last_status\` = 'Online', \`last_error\` = NULL, \`router_identity\` = ?, \`router_version\` = ?, \`last_polled_at\` = ?, \`active_count\` = ?
+           WHERE \`id\` = ?`,
+          [result.identity, result.version || null, nowSql, result.activePppoeCount, routerId]
+        );
+      }
+      return res.json(result);
+    } catch (err: any) {
+      if (routerId > 0) {
+        const nowSql = formatSqlNowWib();
+        await getMysqlPool()
+          .execute(
+            `UPDATE \`mikrotik_routers\`
+             SET \`last_status\` = 'Error', \`last_error\` = ?, \`last_polled_at\` = ?
+             WHERE \`id\` = ?`,
+            [String(err?.message || 'Koneksi gagal').slice(0, 500), nowSql, routerId]
+          )
+          .catch(() => {});
+      }
+      return res.status(502).json({
+        success: false,
+        message: err?.message || 'Gagal terhubung ke MikroTik API.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/routers', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const auth = req.auth!;
+    const body = req.body || {};
+    const namaRouter = String(body.namaRouter || '').trim();
+    const cabang = String(body.cabang || auth.cabang || 'Pusat').trim() || 'Pusat';
+    const monitoringMode = normalizeMikrotikMonitoringMode(body.monitoringMode);
+    const staticIps = parseStaticIpTargets(body.staticIps).slice(0, 200);
+    const visibleCabangs = parseVisibleCabangs(
+      body.visibleCabangs,
+      access.isSuperadmin ? 'Semua Cabang' : cabang
+    );
+    const host = normalizeMikrotikHost(String(body.host || ''));
+    const port = normalizeMikrotikPort(body.port, 8728);
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : port === 8729;
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    const isEnabled = body.isEnabled !== false;
+
+    if (!namaRouter || namaRouter.length > 120) {
+      return res.status(400).json({ success: false, message: 'Nama router wajib diisi (maks. 120 karakter).' });
+    }
+    if (!host) {
+      return res.status(400).json({ success: false, message: 'Host / IP lokal MikroTik tidak valid.' });
+    }
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: 'Username dan password API MikroTik wajib diisi.' });
+    }
+    if (monitoringMode === 'ip_static' && staticIps.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Untuk mode monitoring User IP Static, masukkan minimal 1 IP Address Static pelanggan.'
+      });
+    }
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const nowSql = formatSqlNowWib();
+      const passwordEnc = encryptMikrotikPassword(password);
+
+      const [ins] = await db.execute<ResultSetHeader>(
+        `INSERT INTO \`mikrotik_routers\`
+         (\`nama_router\`, \`cabang\`, \`monitoring_mode\`, \`static_ips_json\`, \`visible_cabangs_json\`, \`host\`, \`port\`, \`use_tls\`, \`username\`, \`password_enc\`, \`is_enabled\`, \`created_by\`, \`updated_at\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          namaRouter,
+          cabang,
+          monitoringMode,
+          staticIps.length > 0 ? JSON.stringify(staticIps) : null,
+          JSON.stringify(visibleCabangs),
+          host,
+          port,
+          useTls ? 1 : 0,
+          username,
+          passwordEnc,
+          isEnabled ? 1 : 0,
+          auth.username,
+          nowSql
+        ]
+      );
+
+      if (isEnabled) {
+        void pollEnabledMikrotikRouters(ins.insertId);
+      }
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Tambah Router MikroTik',
+        targetModule: 'Mikrotik Session',
+        description: `Menambahkan koneksi MikroTik "${namaRouter}" (${host}:${port}, Cabang ${cabang}, Mode: ${monitoringMode === 'ip_static' ? `IP Static (${staticIps.length} IP)` : 'PPPoE'}, Akses: ${visibleCabangs.join(', ')})`,
+        req
+      });
+
+      const [rows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [ins.insertId]
+      );
+
+      return res.json({
+        success: true,
+        router: rows[0] ? mapMikrotikRouterPublic(rows[0]) : null
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menyimpan konfigurasi router MikroTik.'
+      });
+    }
+  });
+
+  app.put('/api/mikrotik/routers/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const routerId = Number(req.params.id);
+    if (!Number.isFinite(routerId) || routerId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID router tidak valid.' });
+    }
+
+    const auth = req.auth!;
+    const body = req.body || {};
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [existingRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [routerId]
+      );
+      const existing = existingRows[0];
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Router MikroTik tidak ditemukan.' });
+      }
+      if (!canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, existing.cabang, existing.visible_cabangs_json)) {
+        return res.status(403).json({ success: false, message: 'Router tidak termasuk hak akses cabang Anda.' });
+      }
+
+      const namaRouter = String(body.namaRouter ?? existing.nama_router).trim();
+      const cabang = String(body.cabang ?? existing.cabang).trim() || existing.cabang;
+      const prevMode = normalizeMikrotikMonitoringMode(existing.monitoring_mode);
+      const monitoringMode =
+        body.monitoringMode !== undefined ? normalizeMikrotikMonitoringMode(body.monitoringMode) : prevMode;
+      const prevStaticIps = parseStaticIpTargets(existing.static_ips_json);
+      const staticIps =
+        body.staticIps !== undefined
+          ? parseStaticIpTargets(body.staticIps).slice(0, 200)
+          : prevStaticIps;
+      const visibleCabangs =
+        body.visibleCabangs !== undefined
+          ? parseVisibleCabangs(body.visibleCabangs, cabang)
+          : parseVisibleCabangs(existing.visible_cabangs_json, cabang);
+      const host = normalizeMikrotikHost(String(body.host ?? existing.host));
+      const port = normalizeMikrotikPort(body.port ?? existing.port, Number(existing.port) || 8728);
+      const useTls = typeof body.useTls === 'boolean' ? body.useTls : port === 8729;
+      const username = String(body.username ?? existing.username).trim();
+      const newPassword = String(body.password || '');
+      const passwordEnc = newPassword ? encryptMikrotikPassword(newPassword) : existing.password_enc;
+      const isEnabled =
+        typeof body.isEnabled === 'boolean' ? body.isEnabled : Boolean(Number(existing.is_enabled));
+
+      if (!namaRouter || !host || !username) {
+        return res.status(400).json({ success: false, message: 'Nama router, host, dan username wajib diisi.' });
+      }
+      if (monitoringMode === 'ip_static' && staticIps.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Untuk mode monitoring User IP Static, masukkan minimal 1 IP Address Static pelanggan.'
+        });
+      }
+
+      const nowSql = formatSqlNowWib();
+      await db.execute(
+        `UPDATE \`mikrotik_routers\`
+         SET \`nama_router\` = ?, \`cabang\` = ?, \`monitoring_mode\` = ?, \`static_ips_json\` = ?, \`visible_cabangs_json\` = ?, \`host\` = ?, \`port\` = ?, \`use_tls\` = ?, \`username\` = ?, \`password_enc\` = ?, \`is_enabled\` = ?, \`updated_at\` = ?
+         WHERE \`id\` = ?`,
+        [
+          namaRouter,
+          cabang,
+          monitoringMode,
+          staticIps.length > 0 ? JSON.stringify(staticIps) : null,
+          JSON.stringify(visibleCabangs),
+          host,
+          port,
+          useTls ? 1 : 0,
+          username,
+          passwordEnc,
+          isEnabled ? 1 : 0,
+          nowSql,
+          routerId
+        ]
+      );
+
+      const modeOrTargetsChanged =
+        monitoringMode !== prevMode || JSON.stringify(staticIps) !== JSON.stringify(prevStaticIps);
+      const connChanged =
+        host !== existing.host ||
+        port !== Number(existing.port) ||
+        useTls !== Boolean(Number(existing.use_tls)) ||
+        username !== existing.username ||
+        Boolean(newPassword);
+
+      if (!isEnabled || connChanged) {
+        closePersistentMikrotikClient(routerId);
+      }
+      if (!isEnabled || modeOrTargetsChanged || connChanged) {
+        mikrotikRuntimeMap.delete(routerId);
+      }
+      if (isEnabled) {
+        void pollEnabledMikrotikRouters(routerId);
+      }
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Update Router MikroTik',
+        targetModule: 'Mikrotik Session',
+        description: `Memperbarui konfigurasi MikroTik "${namaRouter}" (${host}:${port}, Cabang ${cabang}, Mode: ${monitoringMode === 'ip_static' ? `IP Static (${staticIps.length} IP)` : 'PPPoE'}, Akses: ${visibleCabangs.join(', ')})`,
+        req
+      });
+
+      const [updatedRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [routerId]
+      );
+
+      return res.json({
+        success: true,
+        router: updatedRows[0] ? mapMikrotikRouterPublic(updatedRows[0]) : null
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memperbarui konfigurasi router MikroTik.'
+      });
+    }
+  });
+
+  app.delete('/api/mikrotik/routers/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const routerId = Number(req.params.id);
+    if (!Number.isFinite(routerId) || routerId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID router tidak valid.' });
+    }
+
+    const auth = req.auth!;
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [rows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT id, nama_router, cabang, visible_cabangs_json, host, port FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [routerId]
+      );
+      const existing = rows[0];
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Router MikroTik tidak ditemukan.' });
+      }
+      if (!canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, existing.cabang, existing.visible_cabangs_json)) {
+        return res.status(403).json({ success: false, message: 'Router berada di luar akses cabang Anda.' });
+      }
+
+      closePersistentMikrotikClient(routerId);
+      await db.execute(`DELETE FROM \`mikrotik_routers\` WHERE \`id\` = ?`, [routerId]);
+      await db.execute(`DELETE FROM \`mikrotik_pppoe_contacts\` WHERE \`router_id\` = ?`, [routerId]);
+      mikrotikRuntimeMap.delete(routerId);
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Hapus Router MikroTik',
+        targetModule: 'Mikrotik Session',
+        description: `Menghapus router MikroTik "${existing.nama_router}" (${existing.host}:${existing.port})`,
+        req
+      });
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menghapus router MikroTik.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/routers/:id/toggle', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const routerId = Number(req.params.id);
+    if (!Number.isFinite(routerId) || routerId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID router tidak valid.' });
+    }
+
+    const auth = req.auth!;
+    const body = req.body || {};
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [rows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [routerId]
+      );
+      const existing = rows[0];
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Router MikroTik tidak ditemukan.' });
+      }
+      if (!canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, existing.cabang, existing.visible_cabangs_json)) {
+        return res.status(403).json({ success: false, message: 'Router berada di luar akses cabang Anda.' });
+      }
+
+      const nextEnabled =
+        typeof body.isEnabled === 'boolean' ? body.isEnabled : !Boolean(Number(existing.is_enabled));
+      const nowSql = formatSqlNowWib();
+
+      if (!nextEnabled) {
+        // Intentional maintenance off: close persistent socket immediately & do NOT send router-disconnect WA alert
+        closePersistentMikrotikClient(routerId);
+        mikrotikRuntimeMap.delete(routerId);
+        await db.execute(
+          `UPDATE \`mikrotik_routers\`
+           SET \`is_enabled\` = 0, \`last_status\` = 'Nonaktif', \`last_error\` = NULL, \`active_count\` = 0, \`updated_at\` = ?
+           WHERE \`id\` = ?`,
+          [nowSql, routerId]
+        );
+      } else {
+        await db.execute(
+          `UPDATE \`mikrotik_routers\`
+           SET \`is_enabled\` = 1, \`last_status\` = 'Belum Diuji', \`last_error\` = NULL, \`updated_at\` = ?
+           WHERE \`id\` = ?`,
+          [nowSql, routerId]
+        );
+        void pollEnabledMikrotikRouters(routerId);
+      }
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: nextEnabled ? 'Aktifkan Router MikroTik' : 'Matikan Router MikroTik (Maintenance)',
+        targetModule: 'Mikrotik Session',
+        description: nextEnabled
+          ? `Mengaktifkan kembali monitoring router "${existing.nama_router}" (${existing.cabang})`
+          : `Mematikan sementara (Maintenance Off) router "${existing.nama_router}" (${existing.cabang})`,
+        req
+      });
+
+      const [updatedRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` WHERE \`id\` = ? LIMIT 1`,
+        [routerId]
+      );
+      return res.json({
+        success: true,
+        isEnabled: nextEnabled,
+        router: updatedRows[0] ? mapMikrotikRouterPublic(updatedRows[0]) : null
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal mengubah status maintenance router MikroTik.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/poll-now', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+    lastMikrotikClientViewAtMs = Date.now();
+    await pollEnabledMikrotikRouters();
+    return res.json({ success: true });
+  });
+
+  app.get('/api/mikrotik/realtime', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+
+    lastMikrotikClientViewAtMs = Date.now();
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const rawSinceEventId = Number(req.query.sinceEventId || 0);
+      const sinceEventId = Number.isFinite(rawSinceEventId) && rawSinceEventId > 0 ? Math.floor(rawSinceEventId) : 0;
+      const filterRouterId = Number(req.query.routerId || 0);
+
+      const [routerRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` ORDER BY \`cabang\` ASC, \`nama_router\` ASC`
+      );
+
+      const visibleRouterRows = routerRows.filter((r) =>
+        canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, r.cabang, r.visible_cabangs_json)
+      );
+
+      const needsImmediatePoll = visibleRouterRows.some((r) => {
+        if (!Number(r.is_enabled)) return false;
+        const st = mikrotikRuntimeMap.get(Number(r.id));
+        return !st || Date.now() - st.lastPolledAtMs > 5000;
+      });
+      if (needsImmediatePoll && !isMikrotikPollRunning) {
+        await pollEnabledMikrotikRouters();
+      }
+
+      const [freshRouterRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` ORDER BY \`cabang\` ASC, \`nama_router\` ASC`
+      );
+      const routers = freshRouterRows
+        .filter((r) => canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, r.cabang, r.visible_cabangs_json))
+        .map(mapMikrotikRouterPublic);
+
+      const [accountBranchRows] = await db.execute<RowDataPacket[]>(
+        `SELECT DISTINCT cabang FROM \`user_accounts\` WHERE cabang IS NOT NULL AND cabang != '' ORDER BY cabang ASC`
+      );
+      const branchSet = new Set<string>();
+      for (const br of accountBranchRows) {
+        const c = String(br.cabang || '').trim();
+        if (c && c.toLowerCase() !== 'semua cabang') branchSet.add(c);
+      }
+      for (const r of routers) {
+        const c = String(r.cabang || '').trim();
+        if (c && c.toLowerCase() !== 'semua cabang') branchSet.add(c);
+        for (const vc of r.visibleCabangs) {
+          if (vc && vc.toLowerCase() !== 'semua cabang') branchSet.add(vc);
+        }
+      }
+      const availableBranches = Array.from(branchSet).sort((a, b) => a.localeCompare(b));
+
+      const visibleRouterIds = new Set(routers.map((r) => r.id));
+      const targetRouterIds =
+        filterRouterId > 0 && visibleRouterIds.has(filterRouterId) ? new Set([filterRouterId]) : visibleRouterIds;
+
+      const sessions: MikrotikActiveSession[] = [];
+      for (const rId of targetRouterIds) {
+        const st = mikrotikRuntimeMap.get(rId);
+        if (st?.activeSessions?.length) {
+          sessions.push(...st.activeSessions);
+        }
+      }
+
+      sessions.sort((a, b) => b.totalBps - a.totalBps || b.totalBytes - a.totalBytes);
+
+      const trafficHistory: MikrotikTrafficSample[] = mikrotikTrafficRing.map((slot) => {
+        let totalRxBps = 0;
+        let totalTxBps = 0;
+        let activeUsers = 0;
+        for (const [rId, info] of slot.perRouter.entries()) {
+          if (targetRouterIds.has(rId)) {
+            totalRxBps += info.rxBps;
+            totalTxBps += info.txBps;
+            activeUsers += info.activeUsers;
+          }
+        }
+        return {
+          timestampMs: slot.timestampMs,
+          timeLabel: slot.timeLabel,
+          dateTimeLabel: slot.dateTimeLabel,
+          totalRxBps,
+          totalTxBps,
+          activeUsers
+        };
+      });
+
+      // Build separated per-branch realtime traffic & per-router data usage breakdown
+      const routersInScope = routers.filter((r) => targetRouterIds.has(r.id));
+      const branchGroups = new Map<string, typeof routersInScope>();
+      for (const r of routersInScope) {
+        const branchKey = String(r.cabang || 'Pusat').trim() || 'Pusat';
+        const existingGroup = branchGroups.get(branchKey) || [];
+        existingGroup.push(r);
+        branchGroups.set(branchKey, existingGroup);
+      }
+
+      const branchTraffic: MikrotikBranchTrafficSeries[] = Array.from(branchGroups.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([branchName, branchRouters]) => {
+          const branchRouterIdSet = new Set(branchRouters.map((br) => br.id));
+          const samples: MikrotikTrafficSample[] = mikrotikTrafficRing.map((slot) => {
+            let rx = 0;
+            let tx = 0;
+            let users = 0;
+            for (const [rId, info] of slot.perRouter.entries()) {
+              if (branchRouterIdSet.has(rId)) {
+                rx += info.rxBps;
+                tx += info.txBps;
+                users += info.activeUsers;
+              }
+            }
+            return {
+              timestampMs: slot.timestampMs,
+              timeLabel: slot.timeLabel,
+              dateTimeLabel: slot.dateTimeLabel,
+              totalRxBps: rx,
+              totalTxBps: tx,
+              activeUsers: users
+            };
+          });
+
+          const routerBreakdown = branchRouters.map((br) => ({
+            routerId: br.id,
+            namaRouter: br.namaRouter,
+            monitoringMode: br.monitoringMode,
+            lastStatus: br.lastStatus,
+            isEnabled: br.isEnabled,
+            isConnected: br.isConnected,
+            monitorUptimeSeconds: br.monitorUptimeSeconds,
+            monitorUptime: br.monitorUptime,
+            activeUsers: br.activeCount,
+            rxBps: br.rxBps,
+            txBps: br.txBps,
+            rxBytes: br.rxBytes,
+            txBytes: br.txBytes,
+            totalBytes: br.rxBytes + br.txBytes
+          }));
+
+          return {
+            cabang: branchName,
+            routerIds: branchRouters.map((br) => br.id),
+            routers: routerBreakdown,
+            totalActiveUsers: routerBreakdown.reduce((acc, item) => acc + item.activeUsers, 0),
+            currentRxBps: routerBreakdown.reduce((acc, item) => acc + item.rxBps, 0),
+            currentTxBps: routerBreakdown.reduce((acc, item) => acc + item.txBps, 0),
+            totalRxBytes: routerBreakdown.reduce((acc, item) => acc + item.rxBytes, 0),
+            totalTxBytes: routerBreakdown.reduce((acc, item) => acc + item.txBytes, 0),
+            samples
+          };
+        });
+
+      const [latestEventRows] = await db.execute<RowDataPacket[]>(
+        `SELECT id, router_id, router_name, cabang, pppoe_user, event_type, ip_address, caller_id, uptime, rx_bytes, tx_bytes, message,
+                DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at_str
+         FROM \`mikrotik_session_events\`
+         ORDER BY \`id\` DESC
+         LIMIT 80`
+      );
+      const events = latestEventRows
+        .filter((ev) => visibleRouterIds.has(Number(ev.router_id)))
+        .filter((ev) => (filterRouterId > 0 ? Number(ev.router_id) === filterRouterId : true))
+        .map(mapMikrotikEventRow);
+
+      const [maxEvRows] = await db.execute<RowDataPacket[]>(
+        `SELECT COALESCE(MAX(id), 0) AS max_id FROM \`mikrotik_session_events\``
+      );
+      const maxEventId = Number(maxEvRows[0]?.max_id) || 0;
+
+      let newEvents: ReturnType<typeof mapMikrotikEventRow>[] = [];
+      if (sinceEventId > 0) {
+        const [newEvRows] = await db.execute<RowDataPacket[]>(
+          `SELECT id, router_id, router_name, cabang, pppoe_user, event_type, ip_address, caller_id, uptime, rx_bytes, tx_bytes, message,
+                  DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at_str
+           FROM \`mikrotik_session_events\`
+           WHERE \`id\` > ?
+           ORDER BY \`id\` ASC
+           LIMIT 50`,
+          [sinceEventId]
+        );
+        newEvents = newEvRows
+          .filter((ev) => visibleRouterIds.has(Number(ev.router_id)))
+          .filter((ev) => (filterRouterId > 0 ? Number(ev.router_id) === filterRouterId : true))
+          .map(mapMikrotikEventRow);
+      }
+
+      const todayDateWib = formatSqlNowWib().slice(0, 10);
+      const [todayCountsRows] = await db.execute<RowDataPacket[]>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN event_type = 'Connect' THEN 1 ELSE 0 END), 0) AS connect_today,
+           COALESCE(SUM(CASE WHEN event_type = 'Disconnect' THEN 1 ELSE 0 END), 0) AS disconnect_today
+         FROM \`mikrotik_session_events\`
+         WHERE DATE(\`created_at\`) = ?`,
+        [todayDateWib]
+      );
+
+      const totals = {
+        totalRouters: routers.length,
+        onlineRouters: routers.filter((r) => r.lastStatus === 'Online').length,
+        totalActivePppoe: sessions.length,
+        totalRxBps: sessions.reduce((acc, s) => acc + s.rxBps, 0),
+        totalTxBps: sessions.reduce((acc, s) => acc + s.txBps, 0),
+        totalRxBytes: sessions.reduce((acc, s) => acc + s.rxBytes, 0),
+        totalTxBytes: sessions.reduce((acc, s) => acc + s.txBytes, 0),
+        connectToday: Number(todayCountsRows[0]?.connect_today) || 0,
+        disconnectToday: Number(todayCountsRows[0]?.disconnect_today) || 0
+      };
+
+      return res.json({
+        success: true,
+        serverTimeMs: Date.now(),
+        canManage: access.canManage,
+        availableBranches,
+        routers,
+        sessions,
+        events,
+        newEvents,
+        maxEventId,
+        trafficHistory,
+        branchTraffic,
+        totals
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memuat data realtime MikroTik Session.'
+      });
+    }
+  });
+
+  // 10B-1. PPPoE Contacts Sync, Inline Edit & CSV Import
+  app.get('/api/mikrotik/contacts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [routerRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` ORDER BY \`cabang\` ASC, \`nama_router\` ASC`
+      );
+      const visibleRouters = routerRows.filter((r) =>
+        canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, r.cabang, r.visible_cabangs_json)
+      );
+      if (visibleRouters.length === 0) {
+        return res.json({ success: true, contacts: [] });
+      }
+
+      const visibleRouterIds = visibleRouters.map((r) => Number(r.id));
+      const filterRouterId = Number(req.query.routerId || 0);
+      const targetIds =
+        filterRouterId > 0 && visibleRouterIds.includes(filterRouterId) ? [filterRouterId] : visibleRouterIds;
+
+      const placeholders = targetIds.map(() => '?').join(',');
+      const [rows] = await db.execute<RowDataPacket[]>(
+        `SELECT *,
+                DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s') AS last_seen_at_str,
+                DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at_str
+         FROM \`mikrotik_pppoe_contacts\`
+         WHERE \`router_id\` IN (${placeholders})
+         ORDER BY \`is_online\` DESC, \`cabang\` ASC, \`pppoe_user\` ASC`,
+        targetIds
+      );
+
+      return res.json({
+        success: true,
+        contacts: rows.map(mapMikrotikContactRow)
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memuat daftar user PPPoE & nomor WhatsApp.'
+      });
+    }
+  });
+
+  app.put('/api/mikrotik/contacts/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+
+    const contactId = Number(req.params.id);
+    if (!Number.isFinite(contactId) || contactId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID kontak PPPoE tidak valid.' });
+    }
+
+    const body = req.body || {};
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [existingRows] = await db.execute<RowDataPacket[]>(
+        `SELECT c.*, r.cabang AS router_cabang, r.visible_cabangs_json
+         FROM \`mikrotik_pppoe_contacts\` c
+         LEFT JOIN \`mikrotik_routers\` r ON r.id = c.router_id
+         WHERE c.\`id\` = ? LIMIT 1`,
+        [contactId]
+      );
+      const existing = existingRows[0];
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Data user PPPoE tidak ditemukan.' });
+      }
+      if (
+        !canUserSeeMikrotikBranch(
+          access.isSuperadmin,
+          access.cabang,
+          String(existing.router_cabang || existing.cabang || ''),
+          existing.visible_cabangs_json
+        )
+      ) {
+        return res.status(403).json({ success: false, message: 'Akses ditolak untuk router cabang ini.' });
+      }
+
+      const customerName = String(body.customerName ?? existing.customer_name ?? '').trim().slice(0, 160);
+      const rawWa = String(body.whatsappNumber ?? existing.whatsapp_number ?? '').trim();
+      let cleanWa = '';
+      if (rawWa) {
+        const norm = normalizeKirimiReceiver(rawWa);
+        if (!norm.valid) {
+          return res.status(400).json({
+            success: false,
+            message: norm.error || 'Format nomor WhatsApp tidak valid.'
+          });
+        }
+        cleanWa = norm.receiver;
+      }
+      const notifyWaEnabled =
+        typeof body.notifyWaEnabled === 'boolean'
+          ? body.notifyWaEnabled
+          : Boolean(Number(existing.notify_wa_enabled));
+
+      const nowSql = formatSqlNowWib();
+      await db.execute(
+        `UPDATE \`mikrotik_pppoe_contacts\`
+         SET \`customer_name\` = ?, \`whatsapp_number\` = ?, \`notify_wa_enabled\` = ?, \`updated_at\` = ?
+         WHERE \`id\` = ?`,
+        [customerName || null, cleanWa || null, notifyWaEnabled ? 1 : 0, nowSql, contactId]
+      );
+
+      const [updatedRows] = await db.execute<RowDataPacket[]>(
+        `SELECT *,
+                DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s') AS last_seen_at_str,
+                DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at_str
+         FROM \`mikrotik_pppoe_contacts\` WHERE \`id\` = ? LIMIT 1`,
+        [contactId]
+      );
+
+      return res.json({
+        success: true,
+        contact: updatedRows[0] ? mapMikrotikContactRow(updatedRows[0]) : null
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menyimpan nomor WhatsApp user PPPoE.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/contacts/import', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+
+    const body = req.body || {};
+    const defaultRouterId = Number(body.routerId || 0);
+    const rowsInput = Array.isArray(body.rows) ? body.rows : [];
+    if (rowsInput.length === 0) {
+      return res.status(400).json({ success: false, message: 'Tidak ada baris data CSV untuk diimpor.' });
+    }
+    if (rowsInput.length > 2000) {
+      return res.status(400).json({ success: false, message: 'Maksimal 2.000 baris per proses impor CSV.' });
+    }
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const [routerRows] = await db.execute<MikrotikRouterDbRow[]>(
+        `SELECT * FROM \`mikrotik_routers\` ORDER BY \`id\` ASC`
+      );
+      const visibleRouters = routerRows.filter((r) =>
+        canUserSeeMikrotikBranch(access.isSuperadmin, access.cabang, r.cabang, r.visible_cabangs_json)
+      );
+      if (visibleRouters.length === 0) {
+        return res.status(400).json({ success: false, message: 'Belum ada router MikroTik yang terhubung.' });
+      }
+
+      const routerById = new Map<number, MikrotikRouterDbRow>();
+      const routerByName = new Map<string, MikrotikRouterDbRow>();
+      for (const rr of visibleRouters) {
+        routerById.set(Number(rr.id), rr);
+        routerByName.set(String(rr.nama_router || '').trim().toLowerCase(), rr);
+      }
+
+      // Load existing contacts across visible routers for matching by pppoe_user when routerId isn't provided
+      const visIds = visibleRouters.map((r) => Number(r.id));
+      const placeholders = visIds.map(() => '?').join(',');
+      const [existingContacts] = await db.execute<RowDataPacket[]>(
+        `SELECT id, router_id, pppoe_user FROM \`mikrotik_pppoe_contacts\` WHERE \`router_id\` IN (${placeholders})`,
+        visIds
+      );
+      const existingByUser = new Map<string, number[]>();
+      for (const ec of existingContacts) {
+        const key = String(ec.pppoe_user || '').trim().toLowerCase();
+        const arr = existingByUser.get(key) || [];
+        arr.push(Number(ec.router_id));
+        existingByUser.set(key, arr);
+      }
+
+      let updatedCount = 0;
+      let skippedCount = 0;
+      const errors: string[] = [];
+      const nowSql = formatSqlNowWib();
+
+      for (let i = 0; i < rowsInput.length; i++) {
+        const item = rowsInput[i] || {};
+        const pppoeUser = String(item.pppoeUser || '').trim().slice(0, 160);
+        if (!pppoeUser) {
+          skippedCount++;
+          continue;
+        }
+
+        const rawWa = String(item.whatsappNumber || '').trim();
+        let cleanWa: string | null = null;
+        if (rawWa) {
+          const norm = normalizeKirimiReceiver(rawWa);
+          if (!norm.valid) {
+            errors.push(`Baris ${i + 1} (${pppoeUser}): ${norm.error || 'Nomor WA tidak valid'}`);
+            skippedCount++;
+            continue;
+          }
+          cleanWa = norm.receiver;
+        }
+
+        const customerName = String(item.customerName || '').trim().slice(0, 160) || null;
+        const notifyWaEnabled = item.notifyWaEnabled === false ? 0 : 1;
+
+        let targetRouter: MikrotikRouterDbRow | undefined;
+        const rowRouterId = Number(item.routerId || 0);
+        if (rowRouterId > 0 && routerById.has(rowRouterId)) {
+          targetRouter = routerById.get(rowRouterId);
+        } else if (item.routerName) {
+          targetRouter = routerByName.get(String(item.routerName).trim().toLowerCase());
+        }
+        if (!targetRouter && defaultRouterId > 0 && routerById.has(defaultRouterId)) {
+          targetRouter = routerById.get(defaultRouterId);
+        }
+        if (!targetRouter) {
+          const matchedRouterIds = existingByUser.get(pppoeUser.toLowerCase());
+          if (matchedRouterIds && matchedRouterIds.length > 0) {
+            targetRouter = routerById.get(matchedRouterIds[0]);
+          } else if (visibleRouters.length === 1) {
+            targetRouter = visibleRouters[0];
+          } else if (item.cabang) {
+            const cLower = String(item.cabang).trim().toLowerCase();
+            targetRouter = visibleRouters.find((vr) => String(vr.cabang || '').trim().toLowerCase() === cLower);
+          }
+        }
+
+        if (!targetRouter) {
+          errors.push(`Baris ${i + 1} (${pppoeUser}): Router target tidak ditemukan atau tidak cocok.`);
+          skippedCount++;
+          continue;
+        }
+
+        await db.execute(
+          `INSERT INTO \`mikrotik_pppoe_contacts\`
+           (\`router_id\`, \`router_name\`, \`cabang\`, \`pppoe_user\`, \`customer_name\`, \`whatsapp_number\`, \`notify_wa_enabled\`, \`updated_at\`)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             \`customer_name\` = COALESCE(VALUES(\`customer_name\`), \`customer_name\`),
+             \`whatsapp_number\` = COALESCE(VALUES(\`whatsapp_number\`), \`whatsapp_number\`),
+             \`notify_wa_enabled\` = VALUES(\`notify_wa_enabled\`),
+             \`updated_at\` = VALUES(\`updated_at\`)`,
+          [
+            Number(targetRouter.id),
+            String(targetRouter.nama_router).slice(0, 120),
+            String(targetRouter.cabang || 'Pusat').slice(0, 100),
+            pppoeUser,
+            customerName,
+            cleanWa,
+            notifyWaEnabled,
+            nowSql
+          ]
+        );
+        updatedCount++;
+      }
+
+      await recordActivityLog({
+        username: req.auth!.username,
+        role: req.auth!.role,
+        cabang: req.auth!.cabang,
+        actionType: 'Import Kontak WA PPPoE',
+        targetModule: 'Mikrotik Session',
+        description: `Impor CSV nomor WhatsApp PPPoE (${updatedCount} berhasil, ${skippedCount} dilewati)`,
+        req
+      });
+
+      return res.json({
+        success: true,
+        updatedCount,
+        skippedCount,
+        errors: errors.slice(0, 15)
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal mengimpor data WhatsApp PPPoE.'
+      });
+    }
+  });
+
+  // 10B-2. Peraturan Monitoring & Notifikasi WhatsApp PPPoE
+  app.get('/api/mikrotik/notification-settings', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, false);
+    if (!access.ok) return;
+
+    try {
+      await ensureMysqlSchema();
+      const settings = await getMikrotikNotificationSettings();
+      return res.json({
+        success: true,
+        canManage: access.canManage,
+        settings,
+        waLogs: mikrotikWaLogs.slice(0, 50),
+        defaultConnectTemplate: DEFAULT_MIKROTIK_CONNECT_TEMPLATE,
+        defaultDisconnectTemplate: DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE,
+        defaultRouterDisconnectTemplate: DEFAULT_ROUTER_DISCONNECT_TEMPLATE
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal memuat peraturan notifikasi WhatsApp MikroTik.'
+      });
+    }
+  });
+
+  app.put('/api/mikrotik/notification-settings', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const auth = req.auth!;
+    const body = req.body || {};
+
+    const nocRaw = String(body.nocWhatsappNumbers || '').trim();
+    if (nocRaw) {
+      const parts = nocRaw.split(/[\n,;]+/).map((p) => p.trim()).filter(Boolean);
+      for (const p of parts) {
+        const check = normalizeKirimiReceiver(p);
+        if (!check.valid) {
+          return res.status(400).json({
+            success: false,
+            message: `Nomor WA Admin NOC tidak valid: ${check.error || p}`
+          });
+        }
+      }
+    }
+
+    const nocBranchInput =
+      body.nocBranchNumbers && typeof body.nocBranchNumbers === 'object' && !Array.isArray(body.nocBranchNumbers)
+        ? (body.nocBranchNumbers as Record<string, unknown>)
+        : {};
+    const nocBranchClean: Record<string, string> = {};
+    for (const [branchKeyRaw, numRaw] of Object.entries(nocBranchInput)) {
+      const branchKey = String(branchKeyRaw || '').trim().slice(0, 100);
+      const val = String(numRaw || '').trim();
+      if (!branchKey || !val) continue;
+      const parts = val.split(/[\n,;]+/).map((p) => p.trim()).filter(Boolean);
+      for (const p of parts) {
+        const check = normalizeKirimiReceiver(p);
+        if (!check.valid) {
+          return res.status(400).json({
+            success: false,
+            message: `Nomor WA Admin NOC Cabang "${branchKey}" tidak valid: ${check.error || p}`
+          });
+        }
+      }
+      nocBranchClean[branchKey] = parts.join(', ');
+    }
+
+    const waEnabled = body.waEnabled === true;
+    const notifyOnConnect = body.notifyOnConnect !== false;
+    const notifyOnDisconnect = body.notifyOnDisconnect !== false;
+    const notifyRouterDisconnect = body.notifyRouterDisconnect !== false;
+    const notifyRouterReconnect = body.notifyRouterReconnect !== false;
+    const notifyCustomerEnabled = body.notifyCustomerEnabled !== false;
+    const notifyNocEnabled = body.notifyNocEnabled !== false;
+    const kirimiChannel = body.kirimiChannel === 'qr_fast' ? 'qr_fast' : 'qr_standard';
+    const kirimiDeviceId = String(body.kirimiDeviceId || '').trim().slice(0, 120);
+    const connectTemplate = String(body.connectTemplate || '').trim() || DEFAULT_MIKROTIK_CONNECT_TEMPLATE;
+    const disconnectTemplate = String(body.disconnectTemplate || '').trim() || DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE;
+    const routerDisconnectTemplate =
+      String(body.routerDisconnectTemplate || '').trim() || DEFAULT_ROUTER_DISCONNECT_TEMPLATE;
+
+    try {
+      await ensureMysqlSchema();
+      const db = getMysqlPool();
+      const nowSql = formatSqlNowWib();
+
+      await db.execute(
+        `INSERT INTO \`mikrotik_notification_settings\`
+         (\`id\`, \`wa_enabled\`, \`notify_on_connect\`, \`notify_on_disconnect\`, \`notify_router_disconnect\`, \`notify_router_reconnect\`, \`notify_customer_enabled\`, \`notify_noc_enabled\`, \`noc_whatsapp_numbers\`, \`noc_branch_numbers_json\`, \`kirimi_channel\`, \`kirimi_device_id\`, \`connect_template\`, \`disconnect_template\`, \`router_disconnect_template\`, \`updated_by\`, \`updated_at\`)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           \`wa_enabled\` = VALUES(\`wa_enabled\`),
+           \`notify_on_connect\` = VALUES(\`notify_on_connect\`),
+           \`notify_on_disconnect\` = VALUES(\`notify_on_disconnect\`),
+           \`notify_router_disconnect\` = VALUES(\`notify_router_disconnect\`),
+           \`notify_router_reconnect\` = VALUES(\`notify_router_reconnect\`),
+           \`notify_customer_enabled\` = VALUES(\`notify_customer_enabled\`),
+           \`notify_noc_enabled\` = VALUES(\`notify_noc_enabled\`),
+           \`noc_whatsapp_numbers\` = VALUES(\`noc_whatsapp_numbers\`),
+           \`noc_branch_numbers_json\` = VALUES(\`noc_branch_numbers_json\`),
+           \`kirimi_channel\` = VALUES(\`kirimi_channel\`),
+           \`kirimi_device_id\` = VALUES(\`kirimi_device_id\`),
+           \`connect_template\` = VALUES(\`connect_template\`),
+           \`disconnect_template\` = VALUES(\`disconnect_template\`),
+           \`router_disconnect_template\` = VALUES(\`router_disconnect_template\`),
+           \`updated_by\` = VALUES(\`updated_by\`),
+           \`updated_at\` = VALUES(\`updated_at\`)`,
+        [
+          waEnabled ? 1 : 0,
+          notifyOnConnect ? 1 : 0,
+          notifyOnDisconnect ? 1 : 0,
+          notifyRouterDisconnect ? 1 : 0,
+          notifyRouterReconnect ? 1 : 0,
+          notifyCustomerEnabled ? 1 : 0,
+          notifyNocEnabled ? 1 : 0,
+          nocRaw || null,
+          JSON.stringify(nocBranchClean),
+          kirimiChannel,
+          kirimiDeviceId || null,
+          connectTemplate,
+          disconnectTemplate,
+          routerDisconnectTemplate,
+          auth.username,
+          nowSql
+        ]
+      );
+
+      await recordActivityLog({
+        username: auth.username,
+        role: auth.role,
+        cabang: auth.cabang,
+        actionType: 'Update Peraturan Monitoring MikroTik',
+        targetModule: 'Mikrotik Session',
+        description: `Memperbarui peraturan notifikasi WA MikroTik (WA: ${waEnabled ? 'Aktif' : 'Nonaktif'}, Pelanggan: ${notifyCustomerEnabled ? 'Ya' : 'Tidak'}, NOC Per Cabang: ${Object.keys(nocBranchClean).length} cabang, Alert Router Putus: ${notifyRouterDisconnect ? 'Ya' : 'Tidak'})`,
+        req
+      });
+
+      const updated = await getMikrotikNotificationSettings(db);
+      return res.json({ success: true, settings: updated });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal menyimpan peraturan monitoring MikroTik.'
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/notification-settings/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const access = await ensureMikrotikAccess(req, res, true);
+    if (!access.ok) return;
+
+    const { userCode, secret, defaultDeviceId } = getKirimiCredentials();
+    if (!userCode || !secret) {
+      return res.status(503).json({
+        success: false,
+        message: 'KIRIMI_USER_CODE dan KIRIMI_SECRET belum diatur pada environment server.'
+      });
+    }
+
+    const body = req.body || {};
+    const targetReceiver = String(body.receiver || '').trim();
+    const norm = normalizeKirimiReceiver(targetReceiver);
+    if (!norm.valid) {
+      return res.status(400).json({
+        success: false,
+        message: norm.error || 'Nomor WhatsApp tujuan uji kirim tidak valid.'
+      });
+    }
+
+    const eventType: 'Connect' | 'Disconnect' = body.eventType === 'Disconnect' ? 'Disconnect' : 'Connect';
+    const kirimiChannel = body.kirimiChannel === 'qr_fast' ? 'qr_fast' : 'qr_standard';
+    const deviceId = await resolveQrDeviceId(String(body.kirimiDeviceId || ''), userCode, secret, defaultDeviceId);
+    if (!deviceId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Device ID Kirimi belum dipilih atau tidak ada perangkat QR yang aktif.'
+      });
+    }
+
+    const template =
+      String(body.template || '').trim() ||
+      (eventType === 'Connect' ? DEFAULT_MIKROTIK_CONNECT_TEMPLATE : DEFAULT_MIKROTIK_DISCONNECT_TEMPLATE);
+
+    const messageText = renderMikrotikEventWaMessage({
+      template,
+      eventType,
+      pppoeUser: 'uji_pelanggan_pppoe',
+      customerName: 'Pelanggan Uji Coba',
+      cabang: access.cabang || 'Pusat',
+      routerName: 'MikroTik Test Monitoring',
+      ipAddress: '10.20.30.40',
+      callerId: 'AA:BB:CC:DD:EE:FF',
+      uptime: '2d 04:15:30',
+      rxBytes: 1_240_000_000,
+      txBytes: 8_560_000_000
+    });
+
+    const clientMsgId = sanitizeClientMsgId(`mk_test_${Date.now()}`);
+    const endpoint = kirimiChannel === 'qr_fast' ? '/v1/send-message-fast' : '/v1/send-message';
+    try {
+      const { httpStatus, body: kirimiRes } = await postToKirimi(
+        endpoint,
+        {
+          user_code: userCode,
+          secret,
+          device_id: deviceId,
+          receiver: norm.receiver,
+          message: messageText,
+          clientMsgId
+        },
+        { 'Idempotency-Key': clientMsgId }
+      );
+
+      appendMikrotikWaLog({
+        id: clientMsgId,
+        timestamp: formatWibTimestamp(),
+        eventType: 'Test',
+        pppoeUser: 'uji_pelanggan_pppoe',
+        routerName: 'Test Template',
+        cabang: access.cabang || 'Pusat',
+        targetRole: 'Admin NOC',
+        receiver: norm.receiver,
+        success: Boolean(kirimiRes?.success),
+        message: kirimiRes?.message || (kirimiRes?.success ? 'Tes notifikasi berhasil dikirim.' : 'Gagal mengirim tes.')
+      });
+
+      return res.status(kirimiRes?.success ? 200 : httpStatus || 502).json({
+        success: Boolean(kirimiRes?.success),
+        message: kirimiRes?.message || (kirimiRes?.success ? 'Pesan uji coba berhasil dikirim ke WhatsApp.' : 'Gagal mengirim pesan uji coba.')
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        message: err?.message || 'Gagal menghubungi Kirimi API.'
+      });
+    }
+  });
+
+  // ============================================================================
+  // 11. DEPLOY & PUSH SYNC LANGSUNG KE SERVER DEBIAN (AI STUDIO -> DEBIAN)
+  // ============================================================================
+  const DEPLOY_ROOT_FILES = new Set([
+    'index.html',
+    'package.json',
+    'package-lock.json',
+    'tsconfig.json',
+    'vite.config.ts',
+    'server.ts',
+    '.env.example',
+    'metadata.json'
+  ]);
+  const DEPLOY_ALLOWED_DIRS = ['src', 'server', 'public'];
+  const DEPLOY_EXCLUDED_SEGMENTS = new Set([
+    'node_modules',
+    'dist',
+    '.git',
+    '.deploy-backups',
+    '.deploy-staging',
+    '.aistudio'
+  ]);
+  const MAX_DEPLOY_FILES = 450;
+  const MAX_DEPLOY_SINGLE_FILE_BYTES = 3 * 1024 * 1024;
+  const MAX_DEPLOY_TOTAL_BYTES = 20 * 1024 * 1024;
+
+  function isAllowedDeployRelativePath(relRaw: string): string | null {
+    const cleaned = String(relRaw || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .trim();
+    if (!cleaned || cleaned.includes('\0') || cleaned.includes('..')) return null;
+
+    const segments = cleaned.split('/').filter(Boolean);
+    if (segments.length === 0) return null;
+
+    for (const seg of segments) {
+      if (DEPLOY_EXCLUDED_SEGMENTS.has(seg)) return null;
+      if (seg.startsWith('.env') && seg !== '.env.example') return null;
+      if (seg === '.DS_Store') return null;
+    }
+
+    if (cleaned === 'public/assets/aistudio' || cleaned.startsWith('public/assets/aistudio/')) {
+      return null;
+    }
+
+    if (segments.length === 1) {
+      if (!DEPLOY_ROOT_FILES.has(segments[0])) return null;
+    } else if (!DEPLOY_ALLOWED_DIRS.includes(segments[0])) {
+      return null;
+    }
+
+    const rootResolved = path.resolve(__dirname);
+    const targetResolved = path.resolve(rootResolved, cleaned);
+    if (!targetResolved.startsWith(rootResolved + path.sep)) {
+      return null;
+    }
+    return cleaned;
+  }
+
+  function collectSafeSourceFiles(): Array<{ path: string; contentBase64: string; size: number }> {
+    const collected: Array<{ path: string; contentBase64: string; size: number }> = [];
+    let totalBytes = 0;
+
+    for (const rootFile of DEPLOY_ROOT_FILES) {
+      const fullPath = path.join(__dirname, rootFile);
+      if (fs.existsSync(fullPath)) {
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_DEPLOY_SINGLE_FILE_BYTES) {
+          const buf = fs.readFileSync(fullPath);
+          totalBytes += buf.length;
+          collected.push({
+            path: rootFile,
+            contentBase64: buf.toString('base64'),
+            size: buf.length
+          });
+        }
+      }
+    }
+
+    const walkDir = (dirRel: string) => {
+      const fullDir = path.join(__dirname, dirRel);
+      if (!fs.existsSync(fullDir)) return;
+      const entries = fs.readdirSync(fullDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const childRel = `${dirRel}/${entry.name}`;
+        if (!isAllowedDeployRelativePath(childRel)) {
+          // If it's a directory allowed inside allowed root (e.g. src/components), allow recursion unless excluded
+          if (entry.isDirectory()) {
+            const isExcluded =
+              DEPLOY_EXCLUDED_SEGMENTS.has(entry.name) ||
+              childRel === 'public/assets/aistudio' ||
+              childRel.startsWith('public/assets/aistudio/');
+            if (!isExcluded) walkDir(childRel);
+          }
+          continue;
+        }
+        if (entry.isDirectory()) {
+          walkDir(childRel);
+        } else if (entry.isFile()) {
+          if (collected.length >= MAX_DEPLOY_FILES) return;
+          const fullFile = path.join(__dirname, childRel);
+          const stat = fs.lstatSync(fullFile);
+          if (stat.size > MAX_DEPLOY_SINGLE_FILE_BYTES) continue;
+          if (totalBytes + stat.size > MAX_DEPLOY_TOTAL_BYTES) continue;
+          const buf = fs.readFileSync(fullFile);
+          totalBytes += buf.length;
+          collected.push({
+            path: childRel,
+            contentBase64: buf.toString('base64'),
+            size: buf.length
+          });
+        }
+      }
+    };
+
+    for (const dirName of DEPLOY_ALLOWED_DIRS) {
+      walkDir(dirName);
+    }
+
+    return collected;
+  }
+
+  function authorizeSourceRead(req: Request, res: Response): boolean {
+    if (process.env.NODE_ENV !== 'production') {
+      return true;
+    }
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+    if (/^ais-(?:dev|pre)-[a-z0-9-]+\.[a-z0-9.-]+\.run\.app$/i.test(reqHost)) {
+      return true;
+    }
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (!authHeader.startsWith('Bearer ')) {
+      res.status(401).json({
+        success: false,
+        message: 'Akses paket source di mode produksi memerlukan autentikasi Superadmin.'
+      });
+      return false;
+    }
+    const token = authHeader.slice(7).trim();
+    const payload = verifyAuthToken(token);
+    if (!payload || !isSuperadminUser({ role: payload.role })) {
+      res.status(403).json({
+        success: false,
+        message: 'Hanya Superadmin yang dapat mengunduh paket source aplikasi.'
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function verifyDeploySyncSecret(req: Request, res: Response): boolean {
+    const configuredSecret = (process.env.DEPLOY_SYNC_SECRET || '').trim();
+    if (!configuredSecret) return true;
+    const provided = String(
+      req.headers['x-deploy-secret'] || (req.body && req.body.deploySecret) || ''
+    ).trim();
+    if (!provided || !timingSafeEqualText(provided, configuredSecret)) {
+      res.status(403).json({
+        success: false,
+        code: 'DEPLOY_SECRET_INVALID',
+        message: 'Deploy Sync Secret (DEPLOY_SYNC_SECRET di .env Debian) tidak cocok atau belum diisi.'
+      });
+      return false;
+    }
+    return true;
+  }
+
+  interface StagedDeploySession {
+    id: string;
+    createdBy: string;
+    createdAt: number;
+    deployNote: string;
+    fileParts: Map<string, { totalParts: number; parts: Map<number, string> }>;
+  }
+  interface DeployJobState {
+    id: string;
+    createdBy: string;
+    createdAt: number;
+    status: 'running' | 'completed' | 'failed';
+    stage: string;
+    progressPct: number;
+    updatedCount: number;
+    ranNpmInstall: boolean;
+    restartMode: 'pm2' | 'exit-respawn' | 'manual';
+    logs: string[];
+    settings: any;
+    error?: string;
+    message?: string;
+  }
+  const deploySessions = new Map<string, StagedDeploySession>();
+  const deployJobs = new Map<string, DeployJobState>();
+
+  const pruneExpiredDeploySessions = () => {
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const [id, sess] of deploySessions.entries()) {
+      if (sess.createdAt < cutoff) {
+        deploySessions.delete(id);
+      }
+    }
+  };
+
+  // Source endpoint: export safe source package JSON from current server (AI Studio Preview / Source)
+  app.get('/api/deploy/source-package', (req: Request, res: Response) => {
+    if (!authorizeSourceRead(req, res)) return;
+    try {
+      const files = collectSafeSourceFiles();
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+      let pkgVersion = '1.0.0';
+      const pkgFile = files.find((f) => f.path === 'package.json');
+      if (pkgFile) {
+        try {
+          const parsedPkg = JSON.parse(Buffer.from(pkgFile.contentBase64, 'base64').toString('utf8'));
+          pkgVersion = String(parsedPkg.version || '1.0.0');
+        } catch {
+          // ignore
+        }
+      }
+      return res.json({
+        success: true,
+        sourceNodeEnv: process.env.NODE_ENV || 'development',
+        packageVersion: pkgVersion,
+        fileCount: files.length,
+        totalBytes,
+        files: files.map(({ path: p, contentBase64 }) => ({ path: p, contentBase64 }))
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.message || 'Gagal mengumpulkan file source aplikasi.'
+      });
+    }
+  });
+
+  // Source endpoint: download clean .tar.gz archive (without node_modules, dist, .env, .git, chat screenshots)
+  app.get('/api/deploy/source-archive', (req: Request, res: Response) => {
+    if (!authorizeSourceRead(req, res)) return;
+    const files = collectSafeSourceFiles();
+    const relPaths = files.map((f) => f.path);
+    if (relPaths.length === 0) {
+      return res.status(404).json({ success: false, message: 'Tidak ada berkas source untuk diarsipkan.' });
+    }
+
+    res.setHeader('Content-Type', 'application/gzip');
+    res.setHeader('Content-Disposition', 'attachment; filename="hyperboost-keuangan-update.tar.gz"');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const tarProc = spawn('tar', ['-czf', '-', ...relPaths], {
+      cwd: __dirname
+    });
+
+    tarProc.stdout.pipe(res);
+    tarProc.stderr.on('data', () => {
+      // ignore tar non-fatal warnings
+    });
+    tarProc.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, message: 'Utilitas tar tidak tersedia di server ini.' });
+      } else {
+        res.end();
+      }
+    });
+  });
+
+  // Target endpoint (Debian): check whether target server is ready to receive direct push-deploy
+  app.get('/api/admin/deploy/status', requireAuth, requireSuperadmin, (_req: AuthenticatedRequest, res: Response) => {
+    return res.json({
+      success: true,
+      deployCapable: true,
+      cwd: __dirname,
+      nodeEnv: process.env.NODE_ENV || 'development',
+      pm2Managed: process.env.pm_id !== undefined || Boolean(process.env.PM2_HOME),
+      pmId: process.env.pm_id ?? null,
+      deploySecretRequired: Boolean((process.env.DEPLOY_SYNC_SECRET || '').trim()),
+      platform: process.platform,
+      nodeVersion: process.version
+    });
+  });
+
+  // Target endpoint (Debian): Step 1 - begin staged chunked deploy
+  app.post('/api/admin/deploy/begin', requireAuth, requireSuperadmin, (req: AuthenticatedRequest, res: Response) => {
+    if (!verifyDeploySyncSecret(req, res)) return;
+    pruneExpiredDeploySessions();
+    const deployId = crypto.randomBytes(12).toString('hex');
+    const deployNote = String(req.body?.deployNote || 'Push Sync pembaruan aplikasi dari Google AI Studio')
+      .trim()
+      .slice(0, 240);
+
+    deploySessions.set(deployId, {
+      id: deployId,
+      createdBy: req.auth!.username,
+      createdAt: Date.now(),
+      deployNote,
+      fileParts: new Map()
+    });
+
+    return res.json({ success: true, deployId });
+  });
+
+  // Target endpoint (Debian): Step 2 - receive <=400KB chunk batch (bypasses default Nginx 1MB limit)
+  app.post('/api/admin/deploy/chunk', requireAuth, requireSuperadmin, (req: AuthenticatedRequest, res: Response) => {
+    if (!verifyDeploySyncSecret(req, res)) return;
+    const deployId = String(req.body?.deployId || '').trim();
+    const session = deploySessions.get(deployId);
+    if (!session || session.createdBy !== req.auth!.username) {
+      return res.status(404).json({
+        success: false,
+        message: 'Sesi deploy tidak ditemukan atau sudah kedaluwarsa. Ulangi proses Push Sync.'
+      });
+    }
+
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, message: 'Chunk deploy kosong.' });
+    }
+
+    for (const item of items) {
+      const safeRel = isAllowedDeployRelativePath(String(item?.path || ''));
+      if (!safeRel) {
+        return res.status(400).json({
+          success: false,
+          message: `Path berkas ditolak demi keamanan: ${String(item?.path || '(kosong)')}`
+        });
+      }
+      const partIndex = Math.max(0, Math.floor(Number(item?.partIndex) || 0));
+      const totalParts = Math.max(1, Math.min(200, Math.floor(Number(item?.totalParts) || 1)));
+      const data = String(item?.data || '');
+      if (!data) {
+        return res.status(400).json({ success: false, message: `Data berkas kosong pada ${safeRel}` });
+      }
+
+      if (session.fileParts.size >= MAX_DEPLOY_FILES && !session.fileParts.has(safeRel)) {
+        return res.status(400).json({ success: false, message: 'Jumlah berkas melebihi batas maksimal deploy.' });
+      }
+
+      let entry = session.fileParts.get(safeRel);
+      if (!entry) {
+        entry = { totalParts, parts: new Map() };
+        session.fileParts.set(safeRel, entry);
+      }
+      entry.parts.set(partIndex, data);
+    }
+
+    return res.json({
+      success: true,
+      stagedFiles: session.fileParts.size
+    });
+  });
+
+  // Target endpoint (Debian): Step 3 - write files with backup, run npm install (if needed) + npm run build, bump sync, restart
+  app.post('/api/admin/deploy/commit', requireAuth, requireSuperadmin, async (req: AuthenticatedRequest, res: Response) => {
+    if (!verifyDeploySyncSecret(req, res)) return;
+    const auth = req.auth!;
+    const deployId = String(req.body?.deployId || '').trim();
+    const autoRestart = req.body?.autoRestart !== false;
+    const forceNpmInstall = Boolean(req.body?.runNpmInstall);
+
+    const session = deploySessions.get(deployId);
+    if (!session || session.createdBy !== auth.username) {
+      return res.status(404).json({
+        success: false,
+        message: 'Sesi deploy tidak ditemukan atau telah kedaluwarsa.'
+      });
+    }
+
+    deploySessions.delete(deployId);
+
+    try {
+      const assembled = new Map<string, Buffer>();
+      let totalDecodedBytes = 0;
+
+      for (const [relPath, meta] of session.fileParts.entries()) {
+        if (meta.parts.size !== meta.totalParts) {
+          return res.status(400).json({
+            success: false,
+            message: `Bagian berkas tidak lengkap untuk ${relPath} (${meta.parts.size}/${meta.totalParts}).`
+          });
+        }
+        let joinedBase64 = '';
+        for (let i = 0; i < meta.totalParts; i++) {
+          const part = meta.parts.get(i);
+          if (typeof part !== 'string') {
+            return res.status(400).json({
+              success: false,
+              message: `Bagian ke-${i} hilang pada ${relPath}.`
+            });
+          }
+          joinedBase64 += part;
+        }
+        const buf = Buffer.from(joinedBase64, 'base64');
+        if (buf.length > MAX_DEPLOY_SINGLE_FILE_BYTES) {
+          return res.status(400).json({
+            success: false,
+            message: `Ukuran berkas ${relPath} melebihi batas 3 MB.`
+          });
+        }
+        totalDecodedBytes += buf.length;
+        if (totalDecodedBytes > MAX_DEPLOY_TOTAL_BYTES) {
+          return res.status(400).json({
+            success: false,
+            message: 'Total ukuran seluruh berkas melebihi batas 20 MB.'
+          });
+        }
+        assembled.set(relPath, buf);
+      }
+
+      if (assembled.size === 0) {
+        return res.status(400).json({ success: false, message: 'Tidak ada berkas untuk di-deploy.' });
+      }
+
+      // Check whether package.json dependencies changed
+      const newPkgBuf = assembled.get('package.json');
+      let shouldRunNpmInstall = forceNpmInstall;
+      if (newPkgBuf && !shouldRunNpmInstall) {
+        try {
+          const oldPkgPath = path.join(__dirname, 'package.json');
+          if (fs.existsSync(oldPkgPath)) {
+            const oldPkg = JSON.parse(fs.readFileSync(oldPkgPath, 'utf8'));
+            const newPkg = JSON.parse(newPkgBuf.toString('utf8'));
+            if (
+              JSON.stringify(oldPkg.dependencies || {}) !== JSON.stringify(newPkg.dependencies || {}) ||
+              JSON.stringify(oldPkg.devDependencies || {}) !== JSON.stringify(newPkg.devDependencies || {})
+            ) {
+              shouldRunNpmInstall = true;
+            }
+          }
+        } catch {
+          shouldRunNpmInstall = true;
+        }
+      }
+
+      // Backup overwritten files safely
+      const backupStamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupDir = path.join(__dirname, '.deploy-backups', `backup-${backupStamp}`);
+      fs.mkdirSync(backupDir, { recursive: true });
+
+      let updatedCount = 0;
+      for (const [relPath, buf] of assembled.entries()) {
+        const destPath = path.resolve(__dirname, relPath);
+        if (!destPath.startsWith(path.resolve(__dirname) + path.sep)) continue;
+        if (fs.existsSync(destPath)) {
+          const backupTarget = path.join(backupDir, relPath);
+          fs.mkdirSync(path.dirname(backupTarget), { recursive: true });
+          fs.copyFileSync(destPath, backupTarget);
+        }
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, buf);
+        updatedCount++;
+      }
+
+      const commandLogs: string[] = [`Menulis ${updatedCount} berkas pembaruan (.env & node_modules aman tidak berubah).`];
+
+      const pmId = process.env.pm_id;
+      const isPm2 = pmId !== undefined;
+      const isProd = process.env.NODE_ENV === 'production';
+      const restartMode: 'pm2' | 'exit-respawn' | 'manual' = !autoRestart
+        ? 'manual'
+        : isPm2
+        ? 'pm2'
+        : isProd
+        ? 'exit-respawn'
+        : 'manual';
+
+      const jobId = crypto.randomBytes(10).toString('hex');
+      const jobState: DeployJobState = {
+        id: jobId,
+        createdBy: auth.username,
+        createdAt: Date.now(),
+        status: 'running',
+        stage: shouldRunNpmInstall ? 'Menjalankan npm install & build produksi...' : 'Menjalankan npm run build di Debian...',
+        progressPct: 84,
+        updatedCount,
+        ranNpmInstall: shouldRunNpmInstall,
+        restartMode,
+        logs: [...commandLogs],
+        settings: null
+      };
+      deployJobs.set(jobId, jobState);
+
+      // Respond immediately so Nginx 60s proxy timeout never aborts long builds
+      res.json({
+        success: true,
+        asyncJob: true,
+        jobId,
+        updatedCount,
+        ranNpmInstall: shouldRunNpmInstall,
+        restartMode,
+        logs: jobState.logs,
+        message: 'Berkas diterima oleh Debian. Proses build & restart berjalan di latar belakang...'
+      });
+
+      const clientIpForLog = extractClientIp(req);
+      const userAgentForLog = String(req.headers['user-agent'] || '');
+      const deviceNameForLog = parseDeviceName(userAgentForLog);
+
+      void (async () => {
+        try {
+          if (shouldRunNpmInstall) {
+            jobState.stage = 'Menjalankan npm install --include=dev...';
+            jobState.progressPct = 86;
+            jobState.logs.push('Menjalankan npm install --include=dev (ada perubahan package.json)...');
+            const installOut = await execFileAsync(
+              'npm',
+              ['install', '--include=dev', '--no-audit', '--no-fund'],
+              {
+                cwd: __dirname,
+                timeout: 240_000,
+                maxBuffer: 8 * 1024 * 1024
+              }
+            );
+            if (installOut.stdout) jobState.logs.push(installOut.stdout.trim().slice(-600));
+          }
+
+          jobState.stage = 'Menjalankan npm run build (compile produksi Vite)...';
+          jobState.progressPct = 92;
+          jobState.logs.push('Menjalankan npm run build (compile produksi Vite)...');
+          const buildOut = await execFileAsync('npm', ['run', 'build'], {
+            cwd: __dirname,
+            timeout: 240_000,
+            maxBuffer: 8 * 1024 * 1024
+          });
+          if (buildOut.stdout) jobState.logs.push(buildOut.stdout.trim().slice(-800));
+
+          if (isMysqlConfigured()) {
+            try {
+              await ensureMysqlSchema();
+              const nowSql = formatSqlNowWib();
+              await getMysqlPool().execute(
+                `UPDATE \`app_settings\`
+                 SET \`sync_version\` = \`sync_version\` + 1,
+                     \`sync_note\` = ?,
+                     \`last_synced_by\` = ?,
+                     \`last_synced_at\` = ?,
+                     \`updated_at\` = ?
+                 WHERE \`id\` = 1`,
+                [session.deployNote, auth.username, nowSql, nowSql]
+              );
+              jobState.settings = await fetchAppSettingsPublicSummary();
+              await getMysqlPool().execute(
+                `INSERT INTO \`app_activity_logs\`
+                 (\`username\`, \`role\`, \`cabang\`, \`action_type\`, \`target_module\`, \`description\`, \`ip_address\`, \`device_name\`, \`created_at\`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  auth.username,
+                  auth.role,
+                  auth.cabang,
+                  'Deploy Push Sync Debian',
+                  'Setting Aplikasi',
+                  `Push Sync ${updatedCount} berkas & rebuild produksi (${session.deployNote})`,
+                  clientIpForLog,
+                  deviceNameForLog,
+                  nowSql
+                ]
+              );
+            } catch {
+              // non-fatal if DB sync logging fails after build
+            }
+          }
+
+          jobState.status = 'completed';
+          jobState.progressPct = 100;
+          jobState.stage =
+            restartMode === 'manual'
+              ? `Deploy ${updatedCount} berkas & build selesai.`
+              : `Deploy ${updatedCount} berkas & build sukses! Me-restart server Debian (${restartMode})...`;
+          jobState.message =
+            restartMode === 'manual'
+              ? `Deploy ${updatedCount} berkas & build sukses. Restart manual proses Node.js jika belum menggunakan PM2/systemd.`
+              : `Deploy ${updatedCount} berkas & build sukses! Server Debian sedang me-restart otomatis (${restartMode}).`;
+          jobState.logs.push(jobState.message);
+
+          if (restartMode === 'pm2' && pmId !== undefined) {
+            setTimeout(() => {
+              try {
+                const child = spawn('pm2', ['restart', String(pmId)], {
+                  cwd: __dirname,
+                  detached: true,
+                  stdio: 'ignore'
+                });
+                child.on('error', () => {
+                  process.exit(0);
+                });
+                child.unref();
+              } catch {
+                process.exit(0);
+              }
+            }, 1800);
+          } else if (restartMode === 'exit-respawn') {
+            setTimeout(() => {
+              process.exit(0);
+            }, 1800);
+          }
+        } catch (bgErr: any) {
+          const errDetail = String(bgErr?.stderr || bgErr?.stdout || bgErr?.message || 'Build gagal di Debian.').slice(-1200);
+          jobState.status = 'failed';
+          jobState.progressPct = 0;
+          jobState.error = errDetail;
+          jobState.stage = 'Build / instalasi di Debian gagal.';
+          jobState.logs.push(`ERROR: ${errDetail}`);
+        }
+      })();
+      return;
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        message: err?.stderr || err?.message || 'Gagal memproses commit deploy di server Debian.'
+      });
+    }
+  });
+
+  // Target endpoint (Debian): Step 4 - poll background build & restart progress
+  app.get('/api/admin/deploy/job/:jobId', requireAuth, requireSuperadmin, (req: AuthenticatedRequest, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const job = deployJobs.get(jobId);
+    if (!job || job.createdBy !== req.auth!.username) {
+      return res.status(404).json({
+        success: false,
+        message: 'Status job deploy tidak ditemukan atau server baru saja selesai restart.'
+      });
+    }
+    return res.json({
+      success: true,
+      job: {
+        id: job.id,
+        status: job.status,
+        stage: job.stage,
+        progressPct: job.progressPct,
+        updatedCount: job.updatedCount,
+        ranNpmInstall: job.ranNpmInstall,
+        restartMode: job.restartMode,
+        logs: job.logs,
+        settings: job.settings,
+        error: job.error,
+        message: job.message
+      }
+    });
   });
 
   // Ensure unknown /api/* routes return JSON 404 rather than SPA HTML

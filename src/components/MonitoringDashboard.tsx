@@ -8,15 +8,14 @@ import {
   Play,
   RefreshCw,
   Search,
-  TrendingDown,
-  TrendingUp,
   Volume2,
   VolumeX,
   Wallet,
   Zap,
   AlertCircle,
   CheckCircle2,
-  Radio
+  Radio,
+  SlidersHorizontal
 } from 'lucide-react';
 import type {
   MonitoringActivityEvent,
@@ -37,9 +36,14 @@ import {
   unlockMonitoringAudio
 } from '../utils/monitoringVoice';
 
+export type MonitoringSubTab = 'dashboard' | 'rules';
+
 interface MonitoringDashboardProps {
   authToken: string;
+  activeSubTab?: MonitoringSubTab;
+  onChangeSubTab?: (subTab: MonitoringSubTab) => void;
   onSessionExpired: () => void;
+  onTokenRenewed?: (nextToken: string) => void;
   onNotify: (title: string, message: string, type?: 'success' | 'warning' | 'info' | 'error') => void;
 }
 
@@ -62,9 +66,21 @@ const MUTATION_ACTION_TYPES = new Set([
   'Catat Pembayaran Gaji'
 ]);
 
+const BRANCH_CARD_GRADIENTS = [
+  'from-[#6d28f6] via-[#5b16f5] to-[#4311cc]',
+  'from-[#2793fa] via-[#1279ef] to-[#085cd1]',
+  'from-[#10b981] via-[#059669] to-[#047857]',
+  'from-[#fb9b43] via-[#f78223] to-[#ea6408]',
+  'from-[#6366f1] via-[#4f46e5] to-[#4338ca]',
+  'from-[#0ea5e9] via-[#0284c7] to-[#0369a1]'
+];
+
 export default function MonitoringDashboard({
   authToken,
+  activeSubTab = 'dashboard',
+  onChangeSubTab,
   onSessionExpired,
+  onTokenRenewed,
   onNotify
 }: MonitoringDashboardProps) {
   const [totals, setTotals] = useState<MonitoringGlobalTotals>(INITIAL_TOTALS);
@@ -72,6 +88,8 @@ export default function MonitoringDashboard({
   const [mutations, setMutations] = useState<MonitoringRealtimeMutation[]>([]);
   const [activities, setActivities] = useState<MonitoringActivityEvent[]>([]);
   const [todayDateWib, setTodayDateWib] = useState<string>('');
+  const [ruleAllBranches, setRuleAllBranches] = useState<string[]>([]);
+  const [ruleVisibleBranches, setRuleVisibleBranches] = useState<string[]>([]);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string>('-');
 
   const [isLoadingInitial, setIsLoadingInitial] = useState<boolean>(true);
@@ -84,7 +102,7 @@ export default function MonitoringDashboard({
   const [jenisFilter, setJenisFilter] = useState<'All' | TransactionJenis>('All');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
-  // Voice & Soft Bell Notification states
+  // Voice & Soft Bell Notification states (persisted in localStorage)
   const [isSoundMuted, setIsSoundMuted] = useState<boolean>(() => {
     try {
       return localStorage.getItem('hyperboost_monitoring_muted') === 'true';
@@ -92,8 +110,21 @@ export default function MonitoringDashboard({
       return false;
     }
   });
-  const [announceNonMutationActivities, setAnnounceNonMutationActivities] = useState<boolean>(true);
-  const [soundVolume, setSoundVolume] = useState<number>(0.9);
+  const [announceNonMutationActivities, setAnnounceNonMutationActivities] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('hyperboost_monitoring_announce_activities') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [soundVolume, setSoundVolume] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('hyperboost_monitoring_volume'));
+      return Number.isFinite(saved) && saved >= 0.2 && saved <= 1 ? saved : 0.9;
+    } catch {
+      return 0.9;
+    }
+  });
   const [audioContextState, setAudioContextState] = useState<'running' | 'suspended' | 'unsupported'>(() =>
     getMonitoringAudioState()
   );
@@ -109,6 +140,14 @@ export default function MonitoringDashboard({
   const isFetchingRef = useRef<boolean>(false);
   const announceActivitiesRef = useRef<boolean>(announceNonMutationActivities);
   announceActivitiesRef.current = announceNonMutationActivities;
+
+  // Stabilize callback refs so parent clock re-renders never restart polling
+  const onSessionExpiredRef = useRef(onSessionExpired);
+  onSessionExpiredRef.current = onSessionExpired;
+  const onTokenRenewedRef = useRef(onTokenRenewed);
+  onTokenRenewedRef.current = onTokenRenewed;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const voiceQueueRef = useRef<MonitoringVoiceQueue | null>(null);
   if (!voiceQueueRef.current) {
@@ -128,7 +167,20 @@ export default function MonitoringDashboard({
   }, [isSoundMuted]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('hyperboost_monitoring_announce_activities', String(announceNonMutationActivities));
+    } catch {
+      // ignore
+    }
+  }, [announceNonMutationActivities]);
+
+  useEffect(() => {
     voiceQueueRef.current?.setVolume(soundVolume);
+    try {
+      localStorage.setItem('hyperboost_monitoring_volume', String(soundVolume));
+    } catch {
+      // ignore
+    }
   }, [soundVolume]);
 
   useEffect(() => {
@@ -214,7 +266,7 @@ export default function MonitoringDashboard({
         });
 
         if (res.status === 401) {
-          onSessionExpired();
+          onSessionExpiredRef.current();
           return;
         }
 
@@ -225,11 +277,16 @@ export default function MonitoringDashboard({
         }
 
         setFetchError('');
+        if (data.renewedToken && onTokenRenewedRef.current) {
+          onTokenRenewedRef.current(data.renewedToken);
+        }
         setTotals(data.totals || INITIAL_TOTALS);
         setBranches(Array.isArray(data.branches) ? data.branches : []);
         setMutations(Array.isArray(data.mutations) ? data.mutations : []);
         setActivities(Array.isArray(data.activities) ? data.activities : []);
         setTodayDateWib(data.todayDateWib || '');
+        if (Array.isArray(data.allBranches)) setRuleAllBranches(data.allBranches);
+        if (Array.isArray(data.visibleBranches)) setRuleVisibleBranches(data.visibleBranches);
 
         const serverDate = new Date(data.serverTimeMs || Date.now());
         setLastUpdatedAt(
@@ -275,7 +332,7 @@ export default function MonitoringDashboard({
               announcementsToSpeak.push(ann);
               setHighlightedBranches((prev) => ({ ...prev, [m.cabang]: nowMs + 8500 }));
               setHighlightedMutationIds((prev) => ({ ...prev, [m.id]: nowMs + 10000 }));
-              onNotify(
+              onNotifyRef.current(
                 m.jenis === 'Masuk' ? 'Mutasi Masuk Realtime' : 'Mutasi Keluar Realtime',
                 ann.displayText,
                 m.jenis === 'Masuk' ? 'success' : 'info'
@@ -284,7 +341,6 @@ export default function MonitoringDashboard({
 
             if (announceActivitiesRef.current) {
               newActs.forEach((act) => {
-                // Skip echoing login/logout noise or activity already covered by newMuts in the same cycle
                 const isRedundantMutationLog =
                   MUTATION_ACTION_TYPES.has(act.actionType) && touchedBranches.has(act.cabang);
                 const isIgnoredAction = /login|logout|test kirim/i.test(act.actionType);
@@ -310,7 +366,7 @@ export default function MonitoringDashboard({
         setIsRefreshing(false);
       }
     },
-    [authToken, onSessionExpired, onNotify]
+    [authToken]
   );
 
   // Initial load & live 4s polling interval
@@ -365,10 +421,19 @@ export default function MonitoringDashboard({
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* Live Status & Voice Controls Bar */}
+      {/* Compact Live Status Bar */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs p-4 sm:p-5 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-[#5b16f5] dark:text-indigo-300 text-xs font-bold">
+              {activeSubTab === 'rules' ? (
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Building2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{activeSubTab === 'rules' ? 'Peraturan Monitoring' : 'Dasbor Monitoring'}</span>
+            </span>
+
             <span
               className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold ${
                 isLivePolling
@@ -380,12 +445,20 @@ export default function MonitoringDashboard({
               <span>{isLivePolling ? 'LIVE MONITORING SEMUA CABANG' : 'MONITORING DIJEDA'}</span>
             </span>
 
-            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 font-medium">
-              <Clock className="w-3.5 h-3.5 text-[#5b16f5] dark:text-indigo-400" />
-              <span>Update terakhir: <strong className="font-mono text-slate-800 dark:text-slate-200">{lastUpdatedAt}</strong></span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Standby On · Bebas Logout Otomatis</span>
             </span>
 
-            {selectedBranch !== 'All' && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 font-medium">
+              <Clock className="w-3.5 h-3.5 text-[#5b16f5] dark:text-indigo-400" />
+              <span>
+                Update terakhir:{' '}
+                <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">{lastUpdatedAt}</strong>
+              </span>
+            </span>
+
+            {activeSubTab === 'dashboard' && selectedBranch !== 'All' && (
               <button
                 type="button"
                 onClick={() => setSelectedBranch('All')}
@@ -398,32 +471,26 @@ export default function MonitoringDashboard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setIsSoundMuted((prev) => !prev)}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
-                isSoundMuted
-                  ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400'
-                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-              }`}
-            >
-              {isSoundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              <span>{isSoundMuted ? 'Suara Bisu' : 'Notif Suara Aktif'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleTestVoiceNotification()}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#5b16f5] hover:bg-[#4c13e3] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
-            >
-              <BellRing className="w-4 h-4" />
-              <span>Test Suara Bell</span>
-            </button>
+            {activeSubTab === 'dashboard' && onChangeSubTab && (
+              <button
+                type="button"
+                onClick={() => onChangeSubTab('rules')}
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition-colors whitespace-nowrap ${
+                  isSoundMuted
+                    ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400'
+                    : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+                title="Buka Peraturan Notifikasi Suara Monitoring"
+              >
+                {isSoundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-600" />}
+                <span>{isSoundMuted ? 'Suara Bisu' : 'Suara Aktif'}</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => setIsLivePolling((prev) => !prev)}
-              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               {isLivePolling ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
               <span>{isLivePolling ? 'Jeda' : 'Lanjutkan'}</span>
@@ -433,79 +500,13 @@ export default function MonitoringDashboard({
               type="button"
               onClick={() => void fetchRealtimeMonitoring(true)}
               disabled={isRefreshing}
-              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
         </div>
-
-        {/* Audio Volume & Activity Options */}
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none text-slate-600 dark:text-slate-300 font-medium">
-              <input
-                type="checkbox"
-                checked={announceNonMutationActivities}
-                onChange={(e) => setAnnounceNonMutationActivities(e.target.checked)}
-                className="rounded border-slate-300 text-[#5b16f5] w-4 h-4 cursor-pointer"
-              />
-              <span>Suarakan juga update aktivitas lainnya (hapus mutasi, hutang, asset)</span>
-            </label>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500 dark:text-slate-400 font-medium">Volume:</span>
-            <input
-              type="range"
-              min={20}
-              max={100}
-              step={10}
-              value={Math.round(soundVolume * 100)}
-              onChange={(e) => setSoundVolume(Number(e.target.value) / 100)}
-              className="w-24 accent-[#5b16f5] cursor-pointer"
-              aria-label="Volume notifikasi suara"
-            />
-            <span className="font-mono text-slate-700 dark:text-slate-300 w-9 text-right">
-              {Math.round(soundVolume * 100)}%
-            </span>
-          </div>
-        </div>
-
-        {/* Audio Context Suspended Warning Banner */}
-        {audioContextState === 'suspended' && !isSoundMuted && (
-          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200">
-              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
-              <span>
-                Browser menahan audio otomatis sebelum ada klik. Klik tombol di kanan agar <strong>Soft Bell &amp; Suara Notifikasi</strong> berbunyi otomatis.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleUnlockAudio()}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
-            >
-              Aktifkan Audio Sekarang
-            </button>
-          </div>
-        )}
-
-        {/* Active Speaking Indicator Banner */}
-        {currentSpeaking && (
-          <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Volume2 className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400 animate-bounce shrink-0" />
-              <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                Notif Suara: &ldquo;{currentSpeaking.displayText}&rdquo;
-              </span>
-            </div>
-            <span className="text-[11px] font-semibold text-[#5b16f5] dark:text-indigo-300 shrink-0">
-              Soft Bell · Sedang Berbicara
-            </span>
-          </div>
-        )}
 
         {fetchError && (
           <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
@@ -515,88 +516,41 @@ export default function MonitoringDashboard({
         )}
       </section>
 
-      {/* Global Aggregate KPI Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="relative overflow-hidden rounded-2xl p-5 bg-gradient-to-br from-[#6d28f6] via-[#5b16f5] to-[#4311cc] text-white shadow-md flex flex-col justify-between min-h-[126px]">
-          <span className="text-xs font-semibold text-white/90">Total Saldo Semua Cabang</span>
-          <div className="flex items-end justify-between mt-4 gap-2">
-            <div className="min-w-0">
-              <p className="text-[11px] text-white/75">{totals.totalBranches} Cabang Terpantau</p>
-              <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums mt-0.5 truncate">
-                {formatRupiahDisplay(totals.globalSaldo)}
-              </p>
-            </div>
-            <Wallet className="w-8 h-8 text-white/30 shrink-0" />
-          </div>
-        </div>
+      {activeSubTab === 'dashboard' && (
+        <>
 
-        <div className="relative overflow-hidden rounded-2xl p-5 bg-gradient-to-br from-[#2793fa] via-[#1279ef] to-[#085cd1] text-white shadow-md flex flex-col justify-between min-h-[126px]">
-          <span className="text-xs font-semibold text-white/90">Total Pemasukan Cabang</span>
-          <div className="flex items-end justify-between mt-4 gap-2">
-            <div className="min-w-0">
-              <p className="text-[11px] text-white/80 truncate">
-                Hari ini: +{formatRupiahDisplay(totals.globalTodayMasuk)}
-              </p>
-              <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums mt-0.5 truncate">
-                {formatRupiahDisplay(totals.globalMasuk)}
-              </p>
-            </div>
-            <TrendingUp className="w-8 h-8 text-white/30 shrink-0" />
-          </div>
-        </div>
-
-        <div className="relative overflow-hidden rounded-2xl p-5 bg-gradient-to-br from-[#fb9b43] via-[#f78223] to-[#ea6408] text-white shadow-md flex flex-col justify-between min-h-[126px]">
-          <span className="text-xs font-semibold text-white/90">Total Pengeluaran Cabang</span>
-          <div className="flex items-end justify-between mt-4 gap-2">
-            <div className="min-w-0">
-              <p className="text-[11px] text-white/80 truncate">
-                Hari ini: -{formatRupiahDisplay(totals.globalTodayKeluar)}
-              </p>
-              <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums mt-0.5 truncate">
-                {formatRupiahDisplay(totals.globalKeluar)}
-              </p>
-            </div>
-            <TrendingDown className="w-8 h-8 text-white/30 shrink-0" />
-          </div>
-        </div>
-
-        <div className="relative overflow-hidden rounded-2xl p-5 bg-gradient-to-br from-[#fc5a5a] via-[#f64343] to-[#e02828] text-white shadow-md flex flex-col justify-between min-h-[126px]">
-          <span className="text-xs font-semibold text-white/90">Transaksi &amp; Sisa Hutang</span>
-          <div className="flex items-end justify-between mt-4 gap-2">
-            <div className="min-w-0">
-              <p className="text-[11px] text-white/80 truncate">
-                Sisa Hutang: {formatRupiahDisplay(totals.globalSisaHutang)}
-              </p>
-              <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums mt-0.5 truncate">
-                {totals.globalTotalTransaksi.toLocaleString('id-ID')} Mutasi
-              </p>
-            </div>
-            <Activity className="w-8 h-8 text-white/30 shrink-0" />
-          </div>
-        </div>
-      </div>
-
-      {/* Realtime Branch Balances Grid */}
+      {/* Total Saldo Per Cabang Cards Grid */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-        <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <Building2 className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400" />
-              <span>Saldo Cabang Realtime ({branches.length} Cabang)</span>
+              <span>Total Saldo Per Cabang ({branches.length} Cabang)</span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Klik kartu cabang untuk memfilter mutasi realtime &amp; log aktivitas cabang tersebut.
+              Pantau saldo kas realtime tiap cabang. Klik kartu cabang untuk menyaring mutasi realtime.
             </p>
           </div>
-          {selectedBranch !== 'All' && (
-            <button
-              type="button"
-              onClick={() => setSelectedBranch('All')}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer self-start sm:self-auto"
-            >
-              Tampilkan Semua Cabang
-            </button>
-          )}
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-xs">
+              <Wallet className="w-3.5 h-3.5 text-[#5b16f5] dark:text-indigo-400 shrink-0" />
+              <span className="text-slate-500 dark:text-slate-400 font-medium">Total Gabungan:</span>
+              <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                {formatRupiahDisplay(totals.globalSaldo)}
+              </strong>
+            </div>
+
+            {selectedBranch !== 'All' && (
+              <button
+                type="button"
+                onClick={() => setSelectedBranch('All')}
+                className="px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-xs font-semibold text-[#5b16f5] dark:text-indigo-300 cursor-pointer"
+              >
+                Tampilkan Semua Cabang
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="p-5">
@@ -609,90 +563,60 @@ export default function MonitoringDashboard({
               Belum ada data cabang terdaftar di database.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {branches.map((br) => {
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
+              {branches.map((br, idx) => {
                 const isHighlighted = Boolean(highlightedBranches[br.cabang]);
                 const isSelected = selectedBranch === br.cabang;
+                const gradient =
+                  br.saldoAkhir < 0
+                    ? 'from-[#fc5a5a] via-[#f64343] to-[#e02828]'
+                    : BRANCH_CARD_GRADIENTS[idx % BRANCH_CARD_GRADIENTS.length];
+
                 return (
                   <button
                     key={br.cabang}
                     type="button"
                     onClick={() => setSelectedBranch((prev) => (prev === br.cabang ? 'All' : br.cabang))}
-                    className={`text-left rounded-2xl p-4 border transition-all cursor-pointer ${
+                    className={`relative overflow-hidden text-left rounded-2xl p-5 bg-gradient-to-br ${gradient} text-white shadow-md transition-all cursor-pointer flex flex-col justify-between min-h-[142px] ${
                       isSelected
-                        ? 'bg-indigo-50/70 dark:bg-indigo-950/30 border-[#5b16f5] ring-2 ring-[#5b16f5]/25'
+                        ? 'ring-4 ring-slate-900/25 dark:ring-white/40 scale-[1.01]'
                         : isHighlighted
-                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-400 ring-2 ring-emerald-400/30'
-                        : 'bg-slate-50/70 dark:bg-slate-950/60 border-slate-200/80 dark:border-slate-800 hover:border-[#5b16f5]/50'
+                        ? 'ring-4 ring-emerald-300 shadow-lg'
+                        : 'hover:brightness-[1.04]'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-extrabold text-slate-900 dark:text-slate-100 truncate">
-                            Cabang {br.cabang}
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-bold text-white/95 truncate">
+                            Saldo Cabang {br.cabang}
                           </span>
                           {isHighlighted && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold animate-pulse">
+                            <span className="px-2 py-0.5 rounded-full bg-white text-emerald-700 text-[10px] font-extrabold animate-pulse">
                               Update Baru
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          {br.totalTransaksi.toLocaleString('id-ID')} transaksi · Update: {br.lastTransactionAt || '-'}
+                        <p className="text-[11px] text-white/75 mt-0.5">
+                          {br.totalTransaksi.toLocaleString('id-ID')} mutasi tercatat
                         </p>
                       </div>
-                      <span
-                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                          br.saldoAkhir >= 0
-                            ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
-                        }`}
-                      >
-                        {br.saldoAkhir >= 0 ? 'Surplus' : 'Defisit'}
-                      </span>
+                      <Wallet className="w-6 h-6 text-white/35 shrink-0" />
                     </div>
 
-                    <div className="mt-3 pt-3 border-t border-slate-200/70 dark:border-slate-800">
-                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Saldo Kas Saat Ini</p>
-                      <p
-                        className={`text-lg sm:text-xl font-extrabold font-mono tabular-nums mt-0.5 ${
-                          br.saldoAkhir >= 0
-                            ? 'text-slate-900 dark:text-slate-100'
-                            : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
+                    <div className="mt-4">
+                      <p className="text-[11px] text-white/80 font-medium">Total Saldo Kas</p>
+                      <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums tracking-tight mt-0.5 truncate">
                         {formatRupiahDisplay(br.saldoAkhir)}
                       </p>
                     </div>
 
-                    <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
-                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
-                        <span className="text-slate-500 dark:text-slate-400 block">Total Masuk</span>
-                        <span className="font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                          +{formatRupiahDisplay(br.totalMasuk)}
-                        </span>
-                        <span className="text-[10px] text-slate-400 block mt-0.5">
-                          Hari ini: +{formatRupiahDisplay(br.todayMasuk)}
-                        </span>
-                      </div>
-                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800">
-                        <span className="text-slate-500 dark:text-slate-400 block">Total Keluar</span>
-                        <span className="font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400">
-                          -{formatRupiahDisplay(br.totalKeluar)}
-                        </span>
-                        <span className="text-[10px] text-slate-400 block mt-0.5">
-                          Hari ini: -{formatRupiahDisplay(br.todayKeluar)}
-                        </span>
-                      </div>
+                    <div className="mt-3 pt-2.5 border-t border-white/15 flex items-center justify-between gap-2 text-[10px] text-white/80">
+                      <span className="truncate">Update: {br.lastTransactionAt || 'Belum ada transaksi'}</span>
+                      <span className="font-bold text-white shrink-0">
+                        {isSelected ? 'Difilter' : 'Lihat →'}
+                      </span>
                     </div>
-
-                    {br.sisaHutangAktif > 0 && (
-                      <div className="mt-2 text-[11px] text-amber-700 dark:text-amber-400 font-semibold flex items-center justify-between">
-                        <span>Sisa Hutang Aktif:</span>
-                        <span className="font-mono">{formatRupiahDisplay(br.sisaHutangAktif)}</span>
-                      </div>
-                    )}
                   </button>
                 );
               })}
@@ -829,10 +753,169 @@ export default function MonitoringDashboard({
           </div>
         </section>
 
-        {/* Right: Voice Alert History + Live Activity Logs */}
-        <section className="xl:col-span-5 space-y-5">
+        {/* Right: Live Activity Logs */}
+        <section className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden flex flex-col">
+          <div className="p-5 border-b border-slate-100 dark:border-slate-800">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Activity className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400" />
+              <span>Log Update Aktivitas Semua Cabang</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pantau aktivitas terbaru dari seluruh operator &amp; admin cabang.
+            </p>
+          </div>
+
+          <div className="p-4 flex-1 max-h-[540px] overflow-y-auto space-y-2.5">
+            {filteredActivities.length === 0 ? (
+              <div className="text-center py-8 text-xs text-slate-500 dark:text-slate-400">
+                Belum ada aktivitas tercatat.
+              </div>
+            ) : (
+              filteredActivities.map((act) => (
+                <div
+                  key={act.id}
+                  className="p-3 rounded-xl bg-slate-50/80 dark:bg-slate-950/70 border border-slate-200/70 dark:border-slate-800 space-y-1 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {act.actionType} · Cabang {act.cabang}
+                    </span>
+                    <span className="font-mono tabular-nums text-[10px] text-slate-400 shrink-0">{act.createdAt}</span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{act.description}</p>
+                  <p className="text-[10px] text-slate-400">
+                    Oleh: <strong className="text-slate-600 dark:text-slate-300">{act.username}</strong> ({act.role}) · {act.targetModule}
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      </div>
+        </>
+      )}
+
+      {/* ===================================================================== */}
+      {/* SUBTAB 2: PERATURAN MONITORING (NOTIFIKASI SUARA & BELL)              */}
+      {/* ===================================================================== */}
+      {activeSubTab === 'rules' && (
+        <div className="space-y-5">
+          {/* Voice & Soft Bell Notification Settings */}
+          <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+            <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <BellRing className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400" />
+                  <span>Peraturan Notifikasi Suara &amp; Soft Bell Cabang</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Atur suara bell pembuka dan pembacaan otomatis nominal mutasi cabang secara realtime.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsSoundMuted((prev) => !prev)}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition-colors whitespace-nowrap ${
+                    isSoundMuted
+                      ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400'
+                      : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {isSoundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  <span>{isSoundMuted ? 'Suara Bisu' : 'Notif Suara Aktif'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleTestVoiceNotification()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#5b16f5] hover:bg-[#4c13e3] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-xs whitespace-nowrap"
+                >
+                  <BellRing className="w-4 h-4" />
+                  <span>Test Suara Bell</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <label className="inline-flex items-center gap-2.5 cursor-pointer select-none text-slate-700 dark:text-slate-200 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={announceNonMutationActivities}
+                    onChange={(e) => setAnnounceNonMutationActivities(e.target.checked)}
+                    className="rounded border-slate-300 text-[#5b16f5] w-4 h-4 cursor-pointer"
+                  />
+                  <span>Suarakan juga update aktivitas lainnya (hapus mutasi, hutang, asset)</span>
+                </label>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="text-slate-500 dark:text-slate-400 font-semibold">Volume:</span>
+                  <input
+                    type="range"
+                    min={20}
+                    max={100}
+                    step={10}
+                    value={Math.round(soundVolume * 100)}
+                    onChange={(e) => setSoundVolume(Number(e.target.value) / 100)}
+                    className="w-28 accent-[#5b16f5] cursor-pointer"
+                    aria-label="Volume notifikasi suara"
+                  />
+                  <span className="font-mono tabular-nums font-bold text-slate-700 dark:text-slate-200 w-10 text-right">
+                    {Math.round(soundVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Audio Context Suspended Warning / Ready Banner */}
+              {audioContextState === 'suspended' && !isSoundMuted ? (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span>
+                      Browser menahan audio otomatis sebelum ada klik. Klik tombol di kanan agar{' '}
+                      <strong>Soft Bell &amp; Suara Notifikasi</strong> berbunyi otomatis.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleUnlockAudio()}
+                    className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Aktifkan Audio Sekarang
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/60 flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isSoundMuted
+                      ? 'Notifikasi suara saat ini sedang dibisukan. Klik "Suara Bisu" di atas untuk mengaktifkan kembali.'
+                      : 'Audio browser aktif — Soft Bell dan pengumuman suara mutasi realtime siap berbunyi otomatis.'}
+                  </span>
+                </div>
+              )}
+
+              {/* Active Speaking Indicator Banner */}
+              {currentSpeaking && (
+                <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Volume2 className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400 animate-bounce shrink-0" />
+                    <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                      Notif Suara: &ldquo;{currentSpeaking.displayText}&rdquo;
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-semibold text-[#5b16f5] dark:text-indigo-300 shrink-0">
+                    Soft Bell · Sedang Berbicara
+                  </span>
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Voice Notification History */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+          <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -854,9 +937,9 @@ export default function MonitoringDashboard({
               )}
             </div>
 
-            <div className="p-4 max-h-[220px] overflow-y-auto space-y-2">
+            <div className="p-4 max-h-[320px] overflow-y-auto space-y-2">
               {voiceHistory.length === 0 ? (
-                <div className="text-center py-5 text-xs text-slate-500 dark:text-slate-400">
+                <div className="text-center py-6 text-xs text-slate-500 dark:text-slate-400">
                   Menunggu update aktivitas baru. Klik <strong>Test Suara Bell</strong> untuk mencoba langsung.
                 </div>
               ) : (
@@ -873,55 +956,47 @@ export default function MonitoringDashboard({
                       />
                       <div className="min-w-0">
                         <p className="font-semibold text-slate-900 dark:text-slate-100">{item.displayText}</p>
-                        <p className="text-[10px] text-slate-400 font-mono mt-0.5">{item.createdAt}</p>
+                        <p className="text-[10px] text-slate-400 font-mono tabular-nums mt-0.5">{item.createdAt}</p>
                       </div>
                     </div>
                   </div>
                 ))
               )}
             </div>
-          </div>
+          </section>
 
-          {/* Realtime Activity Feed */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+          {/* Active Branch Display Rule (Configured by Superadmin) */}
+          <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800">
               <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Activity className="w-4 h-4 text-[#5b16f5] dark:text-indigo-400" />
-                <span>Log Update Aktivitas Semua Cabang</span>
+                <Building2 className="w-4 h-4 text-[#1279ef]" />
+                <span>Cabang yang Ditampilkan (Diatur Superadmin)</span>
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Pantau aktivitas terbaru dari seluruh operator &amp; admin cabang.
+                Daftar saldo &amp; mutasi cabang yang diizinkan tampil di dasbor Monitoring ini. Pengaturan hanya dapat diubah oleh akun role Superadmin melalui menu Kelola Akun.
               </p>
             </div>
-
-            <div className="p-4 max-h-[280px] overflow-y-auto space-y-2.5">
-              {filteredActivities.length === 0 ? (
-                <div className="text-center py-6 text-xs text-slate-500 dark:text-slate-400">
-                  Belum ada aktivitas tercatat.
+            <div className="p-4 sm:p-5 text-xs">
+              {ruleVisibleBranches.length === 0 ? (
+                <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                  Semua cabang aktif ditampilkan ({ruleAllBranches.length || branches.length} cabang).
                 </div>
               ) : (
-                filteredActivities.map((act) => (
-                  <div
-                    key={act.id}
-                    className="p-3 rounded-xl bg-slate-50/80 dark:bg-slate-950/70 border border-slate-200/70 dark:border-slate-800 space-y-1 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {act.actionType} · Cabang {act.cabang}
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400 shrink-0">{act.createdAt}</span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{act.description}</p>
-                    <p className="text-[10px] text-slate-400">
-                      Oleh: <strong className="text-slate-600 dark:text-slate-300">{act.username}</strong> ({act.role}) · {act.targetModule}
-                    </p>
-                  </div>
-                ))
+                <div className="flex flex-wrap gap-2">
+                  {ruleVisibleBranches.map((br) => (
+                    <span
+                      key={br}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-[#1279ef] dark:text-blue-300 font-semibold"
+                    >
+                      Cabang {br}
+                    </span>
+                  ))}
+                </div>
               )}
             </div>
-          </div>
-        </section>
-      </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
